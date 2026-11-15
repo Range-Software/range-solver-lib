@@ -1,3 +1,35 @@
+## Unreleased
+
+### New features
+
+#### Second order elements
+
+- **RSolverHeat**, **RSolverStress** and **RSolverPotential** compute with second
+  order elements: 10-node tetrahedra, 6-node triangles and 3-node lines
+- **RSolverGeneric** `supportsSecondOrder()`: solvers which do not support second
+  order elements compute with first order elements made of corner nodes, values of
+  their node variables in the middle of edges are interpolated afterwards
+- **RSolverMesh** keeps the element order of the model when it generates a new mesh
+- **RSolverStress** stores stresses of models with second order elements on nodes:
+  each volume element finds its stress at its nodes and nodes take the mean of their
+  elements. Models with first order elements keep stresses on elements. Element
+  stress is the weighted mean over integration points, which differ in weight for
+  second order elements
+
+### Fixes
+
+- Prescribed temperatures, electric and velocity potentials and particle
+  concentrations are no longer replaced on nodes an entity with the condition shares
+  with an entity without it. Every entity carries a default environment temperature,
+  which on the first run could overwrite, for example, the fixed temperature of the
+  edges of a face. Boundary conditions now take precedence over initial and
+  environment values at nodes (**RSolverGeneric** `generateNodeVariableVector()`)
+- **RSolverHeat** spreads the load of surface convection with shape functions instead
+  of equal shares, which was wrong for second order elements and is the same for
+  first order ones
+
+---
+
 ## Version 1.2.1
 
 ### New features

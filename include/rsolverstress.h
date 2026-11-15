@@ -104,6 +104,17 @@ class RSolverStress : public RSolverGeneric
         RRVector elementShearStress;
         //! Element VonMisses stress.
         RRVector elementVonMisses;
+        //! Node stress components of a model with second order elements, in global coordinates.
+        //! Mean of the values each volume element finds at the node, or of element values of
+        //! other elements at nodes no volume element has. Order as of elementStress.
+        RRVector nodeStress[6];
+        //! Node normal, shear and VonMisses stress of a model with second order elements.
+        RRVector nodeNormalStress;
+        RRVector nodeShearStress;
+        RRVector nodeVonMisses;
+        //! Whether stresses are stored on nodes - for models with second order elements,
+        //! in which stress varies inside of an element.
+        bool nodeStresses = false;
 
         //! Eigen values.
         RRVector d;
@@ -137,6 +148,9 @@ class RSolverStress : public RSolverGeneric
 
         //! Check if solver has converged.
         bool hasConverged() const override;
+
+        //! Second order elements are computed with their own shape functions.
+        bool supportsSecondOrder() const override;
 
         //! Number of modes the last eigen-value solve actually produced.
         uint getNComputedModes() const override;

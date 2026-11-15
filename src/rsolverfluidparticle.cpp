@@ -216,7 +216,7 @@ void RSolverFluidParticle::prepare()
         this->findBoundaryFaces();
     }
 
-    this->generateVariableVector(R_VARIABLE_PARTICLE_CONCENTRATION,this->elementConcentration,concentrationSetValues,true,this->firstRun,this->firstRun);
+    this->generateNodeVariableVector(R_VARIABLE_PARTICLE_CONCENTRATION,this->elementConcentration,concentrationSetValues,this->nodeConcentration,this->firstRun,this->firstRun);
     this->generateMaterialVecor(RMaterialProperty::Density,this->elementDensity);
     // Model is downscaled at this point - diffusion coefficient [m^2/s] must be scaled as well.
     double diffusionCoefficient = std::max(this->pModel->getProblemSetup().getParticleSetup().getDiffusionCoefficient(),0.0)
@@ -235,7 +235,6 @@ void RSolverFluidParticle::prepare()
     this->maximumSaturation = std::max(this->pModel->getProblemSetup().getParticleSetup().getMaximumSaturation(),0.0)
                             * this->scales.findScaleFactor(R_VARIABLE_PARTICLE_CONCENTRATION);
 
-    this->pModel->convertElementToNodeVector(this->elementConcentration,concentrationSetValues,this->nodeConcentration,true);
 
     if (this->taskIteration == 0)
     {

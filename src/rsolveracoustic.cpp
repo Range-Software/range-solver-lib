@@ -385,8 +385,7 @@ void RSolverAcoustic::prepare()
     RRVector elementVelocityPotential;
     RBVector velocityPotentialSetValues;
 
-    this->generateVariableVector(R_VARIABLE_POTENTIAL,elementVelocityPotential,velocityPotentialSetValues,true,this->firstRun,this->firstRun);
-    this->pModel->convertElementToNodeVector(elementVelocityPotential,velocityPotentialSetValues,this->nodeVelocityPotential,true);
+    this->generateNodeVariableVector(R_VARIABLE_POTENTIAL,elementVelocityPotential,velocityPotentialSetValues,this->nodeVelocityPotential,this->firstRun,this->firstRun);
 
     if (this->harmonic)
     {

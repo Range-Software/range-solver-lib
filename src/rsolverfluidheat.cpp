@@ -626,14 +626,12 @@ void RSolverFluidHeat::prepare()
     // solver has provided a solid temperature for them.
     this->generateNodeBook(R_PROBLEM_FLUID_HEAT);
 
-    this->generateVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,true,this->firstRun,this->firstRun);
+    this->generateNodeVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,this->nodeTemperature,this->firstRun,this->firstRun);
     this->generateMaterialVecor(RMaterialProperty::ThermalConductivity,this->elementConduction);
     this->generateMaterialVecor(RMaterialProperty::HeatCapacity,this->elementCapacity);
     this->generateMaterialVecor(RMaterialProperty::Density,this->elementDensity);
 
     this->generateNodeHeatVector();
-
-    this->pModel->convertElementToNodeVector(this->elementTemperature,temperatureSetValues,this->nodeTemperature,true);
 
     this->applyWallTemperature();
 

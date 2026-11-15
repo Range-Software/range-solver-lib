@@ -59,6 +59,9 @@ class RSolverHeat : public RSolverGeneric
         //! Check if solver has converged.
         bool hasConverged() const override;
 
+        //! Second order elements are computed with their own shape functions.
+        bool supportsSecondOrder() const override;
+
     protected:
 
         //! Store solver results into the shared data container.

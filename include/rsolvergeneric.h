@@ -77,6 +77,8 @@ class RSolverGeneric
         RBVector includableElements;
         //! Surface element inward orientation (if normal is pointing inside computable volume element).
         RBVector inwardElements;
+        //! Second order elements of the model while the solver works with first order ones (see supportsSecondOrder()).
+        std::vector<RElement> secondOrderElements;
 
     public:
 
@@ -108,6 +110,12 @@ class RSolverGeneric
         //! eigen-value solver can return fewer than were requested, so the
         //! result loop must not assume it got all of them.
         virtual uint getNComputedModes() const;
+
+        //! Return true if the solver computes with second order elements.
+        //! Otherwise it works with first order elements made of their corner nodes, nodes
+        //! in the middle of edges are not a part of the solution and get values interpolated
+        //! from both ends of their edge.
+        virtual bool supportsSecondOrder() const;
 
         //! Update old records.
         static void updateOldRecords(const RTimeSolver &rTimeSolver, const QString &modelFileName);
@@ -162,6 +170,13 @@ class RSolverGeneric
         //! Write results.
         void writeResults();
 
+        //! Replace second order elements of the model by first order ones if the solver does not support them.
+        void beginFirstOrderElements();
+
+        //! Put back second order elements replaced by beginFirstOrderElements() and interpolate
+        //! values of node variables to nodes in the middle of their edges.
+        void endFirstOrderElements();
+
         //! Apply displacement if possible.
         void applyDisplacement();
 
@@ -185,6 +200,18 @@ class RSolverGeneric
                                     bool initialConditions,
                                     bool environmentConditions,
                                     bool onlyExplicitBcs = false) const;
+
+        //! Generate element vector of a variable prescribed by boundary, initial and environment
+        //! conditions (see generateVariableVector()) and its node vector. Node values are set
+        //! only where a condition is applied, others are kept. Boundary conditions take
+        //! precedence at nodes: a node shared by an element with a boundary condition and one
+        //! with only an initial or environment value gets the boundary condition value.
+        void generateNodeVariableVector(RVariableType variableType,
+                                        RRVector &elementValues,
+                                        RBVector &setValues,
+                                        RRVector &nodeValues,
+                                        bool initialConditions,
+                                        bool environmentConditions) const;
 
         //! Generate element vector holding the heat source density prescribed by
         //! the Heat boundary condition.

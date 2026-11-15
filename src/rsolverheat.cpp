@@ -264,7 +264,7 @@ void RSolverHeat::prepare()
 
 //    this->pModel->convertNodeToElementVector(this->nodeTemperature,this->elementTemperature);
 
-    this->generateVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,true,this->firstRun,this->firstRun);
+    this->generateNodeVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,this->nodeTemperature,this->firstRun,this->firstRun);
     // The Heat boundary condition prescribes the total heat input for the whole
     // entity - it is spread over the entity measure to give the source density
     // the assembly below integrates.
@@ -278,7 +278,6 @@ void RSolverHeat::prepare()
     this->generateMaterialVecor(RMaterialProperty::HeatCapacity,this->elementCapacity);
     this->generateMaterialVecor(RMaterialProperty::Density,this->elementDensity);
 
-    this->pModel->convertElementToNodeVector(this->elementTemperature,temperatureSetValues,this->nodeTemperature,true);
 
     uint nEnabled = this->nodeBook.getNEnabled();
 
@@ -542,16 +541,9 @@ void RSolverHeat::prepare()
                         }
                         // Force
                         fe[m] += (this->elementHeat[elementID] + this->elementHeatRateArea[elementID] + this->elementRadiativeHeat[elementID] + this->elementJouleHeat[elementID]) * N[m] * detJ * shapeFunc.getW();
-                    }
-                }
-
-                // Convection force
-                double elementArea = 0.0;
-                if (element.findArea(this->pModel->getNodes(),elementArea))
-                {
-                    for (unsigned m=0;m<element.size();m++)
-                    {
-                        fe[m] += htc * htt * elementArea / element.size();
+                        // Convection force, integrated with the shape functions as the convection matrix is.
+                        // Second order elements do not take equal shares at their nodes.
+                        fe[m] += htc * htt * N[m] * detJ * shapeFunc.getW();
                     }
                 }
                 this->assemblyMatrix(elementID,Me,Ke,fe,Ap[uint(omp_get_thread_num())],bp[uint(omp_get_thread_num())]);
@@ -1436,5 +1428,10 @@ bool RSolverHeat::getNaturalConvection(const RElementGroup &elementGroup, uint e
 
     htc = convection.calculateHtc();
 
+    return true;
+}
+
+bool RSolverHeat::supportsSecondOrder() const
+{
     return true;
 }

@@ -51,13 +51,12 @@ void RSolverElectrostatics::prepare()
 
     this->generateNodeBook(R_PROBLEM_ELECTROSTATICS);
 
-    this->generateVariableVector(R_VARIABLE_ELECTRIC_POTENTIAL,elementElectricPotential,electricPotentialSetValues,true,this->firstRun,this->firstRun);
+    this->generateNodeVariableVector(R_VARIABLE_ELECTRIC_POTENTIAL,elementElectricPotential,electricPotentialSetValues,this->nodeElectricPotential,this->firstRun,this->firstRun);
     this->generateVariableVector(R_VARIABLE_CHARGE_DENSITY,elementChargeDensity,chargeDensitySetValues,true,this->firstRun,this->firstRun);
 
     this->generateMaterialVecor(RMaterialProperty::RelativePermittivity,this->elementRelativePermittivity);
     this->generateMaterialVecor(RMaterialProperty::ElectricalConductivity,this->elementElectricConductivity);
 
-    this->pModel->convertElementToNodeVector(elementElectricPotential,electricPotentialSetValues,this->nodeElectricPotential,true);
 
     this->b.resize(this->nodeBook.getNEnabled());
     this->x.resize(this->nodeBook.getNEnabled());

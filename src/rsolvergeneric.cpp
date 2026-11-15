@@ -39,6 +39,15 @@ void RSolverGeneric::run(bool firstExecution, uint taskIteration, double taskCvg
 
     this->elementTemperature.resize(this->pModel->getNElements(),RVariable::getInitValue(R_VARIABLE_TEMPERATURE));
 
+    // Second order elements are put back also when the solver fails.
+    struct FirstOrderElementsGuard
+    {
+        RSolverGeneric *pSolver;
+        ~FirstOrderElementsGuard() { this->pSolver->endFirstOrderElements(); }
+    };
+    this->beginFirstOrderElements();
+    FirstOrderElementsGuard firstOrderElementsGuard{this};
+
     if (this->taskIteration == 0)
     {
         this->findComputableElements(this->problemType);
@@ -196,6 +205,47 @@ void RSolverGeneric::run(bool firstExecution, uint taskIteration, double taskCvg
     }
 
     this->meshChanged = (this->problemType == R_PROBLEM_MESH);
+}
+
+bool RSolverGeneric::supportsSecondOrder() const
+{
+    return false;
+}
+
+void RSolverGeneric::beginFirstOrderElements()
+{
+    if (this->supportsSecondOrder() || !this->secondOrderElements.empty() || this->pModel->findElementOrder() != 2)
+    {
+        return;
+    }
+    RLogger::info("Problem type \'%s\' is solved with first order elements, values in the middle of their edges are interpolated.\n",
+                  RProblem::getName(this->problemType).toUtf8().constData());
+    this->secondOrderElements.reserve(this->pModel->getNElements());
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        this->secondOrderElements.push_back(rElement);
+        if (RElement::getOrder(rElement.getType()) == 2)
+        {
+            // The element stays in its group, its kind does not change.
+            this->pModel->setElement(i,rElement.getLinearElement(),false);
+        }
+    }
+}
+
+void RSolverGeneric::endFirstOrderElements()
+{
+    if (this->secondOrderElements.empty())
+    {
+        return;
+    }
+    for (uint i=0;i<uint(this->secondOrderElements.size());i++)
+    {
+        this->pModel->setElement(i,this->secondOrderElements[i],false);
+    }
+    this->secondOrderElements.clear();
+    // Results of other solvers and of elements this one does not compute are kept.
+    this->pModel->interpolateMidEdgeNodeValues(RProblem::getVariableTypes(this->problemType),&this->computableElements);
 }
 
 uint RSolverGeneric::getNComputedModes() const
@@ -565,7 +615,14 @@ void RSolverGeneric::writeResults()
 
     if (canWrite)
     {
+        // The written model has its own elements, with results in the middle of their edges.
+        const bool firstOrder = !this->secondOrderElements.empty();
+        this->endFirstOrderElements();
         this->modelFileName = this->pModel->write(this->modelFileName);
+        if (firstOrder)
+        {
+            this->beginFirstOrderElements();
+        }
     }
 }
 
@@ -836,6 +893,49 @@ void RSolverGeneric::generateVariableVector(RVariableType variableType,
                     setValues[pElementGroup->get(k)] = true;
                 }
             }
+        }
+    }
+}
+
+void RSolverGeneric::generateNodeVariableVector(RVariableType variableType,
+                                                RRVector &elementValues,
+                                                RBVector &setValues,
+                                                RRVector &nodeValues,
+                                                bool initialConditions,
+                                                bool environmentConditions) const
+{
+    // Element values - within one entity a boundary condition takes precedence.
+    this->generateVariableVector(variableType,elementValues,setValues,true,initialConditions,environmentConditions);
+    if (!initialConditions && !environmentConditions)
+    {
+        this->pModel->convertElementToNodeVector(elementValues,setValues,nodeValues,true);
+        return;
+    }
+
+    // Node values from initial and environment conditions go first. Every entity carries
+    // a default environment temperature, which would otherwise replace a prescribed
+    // temperature on nodes an entity without a boundary condition shares with one.
+    RRVector startValues;
+    RBVector startSetValues;
+    this->generateVariableVector(variableType,startValues,startSetValues,false,initialConditions,environmentConditions);
+    this->pModel->convertElementToNodeVector(startValues,startSetValues,nodeValues,true);
+
+    // Boundary conditions are applied over them.
+    RRVector boundaryValues;
+    RBVector boundarySetValues;
+    this->generateVariableVector(variableType,boundaryValues,boundarySetValues,true,false,false);
+    RRVector boundaryNodeValues(nodeValues);
+    this->pModel->convertElementToNodeVector(boundaryValues,boundarySetValues,boundaryNodeValues,true);
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        if (!boundarySetValues[i])
+        {
+            continue;
+        }
+        const RElement &rElement = this->pModel->getElement(i);
+        for (uint j=0;j<rElement.size();j++)
+        {
+            nodeValues[rElement.getNodeId(j)] = boundaryNodeValues[rElement.getNodeId(j)];
         }
     }
 }

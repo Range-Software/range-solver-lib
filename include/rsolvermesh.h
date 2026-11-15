@@ -22,6 +22,9 @@ class RSolverMesh : public RSolverGeneric
         //! Check if solver has converged.
         bool hasConverged() const override;
 
+        //! The mesh is generated with elements of the order the model has.
+        bool supportsSecondOrder() const override;
+
     protected:
 
         //! Initialize solver.

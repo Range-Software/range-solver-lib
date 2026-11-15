@@ -1,3 +1,4 @@
+#include <array>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -1410,6 +1411,20 @@ void RSolverStress::process()
     this->elementShearStress.resize(this->pModel->getNElements(),0.0);
     this->elementVonMisses.resize(this->pModel->getNElements(),0.0);
 
+    // Stress of second order elements varies inside of them, it is found at their nodes.
+    this->nodeStresses = (this->pModel->findElementOrder() == 2);
+    RRVector nodeStressWeight;
+    if (this->nodeStresses)
+    {
+        for (uint i=0;i<6;i++)
+        {
+            this->nodeStress[i].resize(this->pModel->getNNodes());
+            this->nodeStress[i].fill(0.0);
+        }
+        nodeStressWeight.resize(this->pModel->getNNodes(),0.0);
+        nodeStressWeight.fill(0.0);
+    }
+
     // Process line elements.
     for (uint i=0;i<this->pModel->getNLines();i++)
     {
@@ -1876,7 +1891,8 @@ void RSolverStress::process()
                         }
                     }
 
-                    double integValue = 1.0/double(nInp);
+                    // Mean over the element - integration points of second order elements have different weights.
+                    double integValue = shapeFunc.getW()/RElement::getTotalWeightFactor(element.getType());
 
                     // Element level stress.
                     for (uint m=0;m<element.size();m++)
@@ -1906,6 +1922,45 @@ void RSolverStress::process()
                     Qe[n] -= thermalStrain * (De[n][0] + De[n][1] + De[n][2]);
                 }
 
+                // Stress at nodes of a second order element, which varies linearly inside of it.
+                // Edges are straight, so the Jacobian is the same everywhere in the element.
+                std::vector<std::array<double,6>> Qn;
+                if (this->nodeStresses && RElement::getOrder(element.getType()) == 2)
+                {
+                    RRMatrix J, Rt;
+                    element.findJacobian(this->pModel->getNodes(),0,J,Rt);
+                    Qn.resize(element.size());
+                    for (uint p=0;p<element.size();p++)
+                    {
+                        const RElementShapeFunction nodeShapeFunc = RElement::generateNodeShapeFunction(element.getType(),p);
+                        const RRMatrix &dN = nodeShapeFunc.getDN();
+                        double eps[6] = {0.0,0.0,0.0,0.0,0.0,0.0};
+                        for (uint m=0;m<element.size();m++)
+                        {
+                            double b[3];
+                            for (uint d=0;d<3;d++)
+                            {
+                                b[d] = dN[m][0]*J[d][0] + dN[m][1]*J[d][1] + dN[m][2]*J[d][2];
+                            }
+                            const double ux = xe[3*m+0], uy = xe[3*m+1], uz = xe[3*m+2];
+                            eps[0] += b[0]*ux;
+                            eps[1] += b[1]*uy;
+                            eps[2] += b[2]*uz;
+                            eps[3] += b[2]*uy + b[1]*uz;
+                            eps[4] += b[2]*ux + b[0]*uz;
+                            eps[5] += b[1]*ux + b[0]*uy;
+                        }
+                        for (uint n=0;n<6;n++)
+                        {
+                            Qn[p][n] = -thermalStrain * (De[n][0] + De[n][1] + De[n][2]);
+                            for (uint k=0;k<6;k++)
+                            {
+                                Qn[p][n] += De[n][k]*eps[k];
+                            }
+                        }
+                    }
+                }
+
                 // Nodal force is the internal elastic force K*u - f_thermal.
                 // There is no acceleration state in the formulation, so no
                 // inertia term.
@@ -1932,6 +1987,14 @@ void RSolverStress::process()
                         this->nodeThermalLoad.y[element.getNodeId(m)] += feThermal[3*m+1];
                         this->nodeThermalLoad.z[element.getNodeId(m)] += feThermal[3*m+2];
                     }
+                    for (uint p=0;p<Qn.size();p++)
+                    {
+                        for (uint n=0;n<6;n++)
+                        {
+                            this->nodeStress[n][element.getNodeId(p)] += Qn[p][n];
+                        }
+                        nodeStressWeight[element.getNodeId(p)] += 1.0;
+                    }
                 }
 
                 // Writes below are per-element - no synchronization needed.
@@ -1956,6 +2019,59 @@ void RSolverStress::process()
         if (abort)
         {
             throw RError(RError::Type::Application,R_ERROR_REF,"Failed to process results.");
+        }
+    }
+
+    if (this->nodeStresses)
+    {
+        // Nodes which no volume element has take the mean of their other elements.
+        RRVector elementWeight(this->pModel->getNNodes(),0.0);
+        RRVector elementSum[6];
+        for (uint n=0;n<6;n++)
+        {
+            elementSum[n].resize(this->pModel->getNNodes(),0.0);
+        }
+        for (uint i=0;i<this->pModel->getNElements();i++)
+        {
+            const RElement &rElement = this->pModel->getElement(i);
+            if (!this->computableElements[i] || R_ELEMENT_TYPE_IS_POINT(rElement.getType()))
+            {
+                continue;
+            }
+            for (uint j=0;j<rElement.size();j++)
+            {
+                const uint nodeID = rElement.getNodeId(j);
+                for (uint n=0;n<6;n++)
+                {
+                    elementSum[n][nodeID] += this->elementStress[n][i];
+                }
+                elementWeight[nodeID] += 1.0;
+            }
+        }
+
+        this->nodeNormalStress.resize(this->pModel->getNNodes());
+        this->nodeShearStress.resize(this->pModel->getNNodes());
+        this->nodeVonMisses.resize(this->pModel->getNNodes());
+        for (uint i=0;i<this->pModel->getNNodes();i++)
+        {
+            double Q[6] = {0.0,0.0,0.0,0.0,0.0,0.0};
+            for (uint n=0;n<6;n++)
+            {
+                if (nodeStressWeight[i] > 0.0)
+                {
+                    Q[n] = this->nodeStress[n][i] / nodeStressWeight[i];
+                }
+                else if (elementWeight[i] > 0.0)
+                {
+                    Q[n] = elementSum[n][i] / elementWeight[i];
+                }
+                this->nodeStress[n][i] = Q[n];
+            }
+            const double QN = std::sqrt(std::max(0.0,Q[0]*Q[0] + Q[1]*Q[1] + Q[2]*Q[2] - (Q[0]*Q[1] + Q[1]*Q[2] + Q[2]*Q[0])));
+            const double QS = std::sqrt(3.0 * (Q[3]*Q[3] + Q[4]*Q[4] + Q[5]*Q[5]));
+            this->nodeNormalStress[i] = QN;
+            this->nodeShearStress[i] = QS;
+            this->nodeVonMisses[i] = std::sqrt(QN*QN + QS*QS);
         }
     }
 }
@@ -2013,23 +2129,28 @@ void RSolverStress::store()
     }
 
     // VonMises Stress
-    uint vonMisesStressPos = this->pModel->findVariable(R_VARIABLE_STRESS_VON_MISES);
-    if (vonMisesStressPos == RConstants::eod)
+    // Models with second order elements have stresses at nodes, others at elements.
+    auto storeStress = [this](RVariableType type, const RRVector &elementValues, const RRVector &nodeValues)
     {
-        vonMisesStressPos = this->pModel->addVariable(R_VARIABLE_STRESS_VON_MISES);
+        const RRVector &values = this->nodeStresses ? nodeValues : elementValues;
+        uint position = this->pModel->findVariable(type);
+        if (position == RConstants::eod)
+        {
+            position = this->pModel->addVariable(type);
+            this->pModel->getVariable(position).getVariableData().setMinMaxDisplayValue(
+                        RStatistics::findMinimumValue(values),
+                        RStatistics::findMaximumValue(values));
+        }
+        RVariable &variable = this->pModel->getVariable(position);
+        variable.setApplyType(this->nodeStresses ? R_VARIABLE_APPLY_NODE : R_VARIABLE_APPLY_ELEMENT);
+        variable.resize(1,uint(values.size()));
+        for (uint i=0;i<uint(values.size());i++)
+        {
+            variable.setValue(0,i,values[i]);
+        }
+    };
 
-        this->pModel->getVariable(vonMisesStressPos).getVariableData().setMinMaxDisplayValue(
-                    RStatistics::findMinimumValue(this->elementVonMisses),
-                    RStatistics::findMaximumValue(this->elementVonMisses));
-    }
-    RVariable &vonMisesStress =  this->pModel->getVariable(vonMisesStressPos);
-
-    vonMisesStress.setApplyType(R_VARIABLE_APPLY_ELEMENT);
-    vonMisesStress.resize(1,this->pModel->getNElements());
-    for (uint i=0;i<this->pModel->getNElements();i++)
-    {
-        vonMisesStress.setValue(0,i,this->elementVonMisses[i]);
-    }
+    storeStress(R_VARIABLE_STRESS_VON_MISES,this->elementVonMisses,this->nodeVonMisses);
 
     // Stress components. Volume elements report them in global coordinates,
     // surface and line elements in their own local element frame.
@@ -2045,62 +2166,11 @@ void RSolverStress::store()
 
     for (uint c=0;c<6;c++)
     {
-        uint stressComponentPos = this->pModel->findVariable(stressComponentTypes[c]);
-        if (stressComponentPos == RConstants::eod)
-        {
-            stressComponentPos = this->pModel->addVariable(stressComponentTypes[c]);
-
-            this->pModel->getVariable(stressComponentPos).getVariableData().setMinMaxDisplayValue(
-                        RStatistics::findMinimumValue(this->elementStress[c]),
-                        RStatistics::findMaximumValue(this->elementStress[c]));
-        }
-        RVariable &stressComponent = this->pModel->getVariable(stressComponentPos);
-
-        stressComponent.setApplyType(R_VARIABLE_APPLY_ELEMENT);
-        stressComponent.resize(1,this->pModel->getNElements());
-        for (uint i=0;i<this->pModel->getNElements();i++)
-        {
-            stressComponent.setValue(0,i,this->elementStress[c][i]);
-        }
+        storeStress(stressComponentTypes[c],this->elementStress[c],this->nodeStress[c]);
     }
 
-    // Normal Stress
-    uint normalStressPos = this->pModel->findVariable(R_VARIABLE_STRESS_NORMAL);
-    if (normalStressPos == RConstants::eod)
-    {
-        normalStressPos = this->pModel->addVariable(R_VARIABLE_STRESS_NORMAL);
-
-        this->pModel->getVariable(normalStressPos).getVariableData().setMinMaxDisplayValue(
-                    RStatistics::findMinimumValue(this->elementNormalStress),
-                    RStatistics::findMaximumValue(this->elementNormalStress));
-    }
-    RVariable &normalStress =  this->pModel->getVariable(normalStressPos);
-
-    normalStress.setApplyType(R_VARIABLE_APPLY_ELEMENT);
-    normalStress.resize(1,this->pModel->getNElements());
-    for (uint i=0;i<this->pModel->getNElements();i++)
-    {
-        normalStress.setValue(0,i,this->elementNormalStress[i]);
-    }
-
-    // Shear Stress
-    uint shearStressPos = this->pModel->findVariable(R_VARIABLE_STRESS_SHEAR);
-    if (shearStressPos == RConstants::eod)
-    {
-        shearStressPos = this->pModel->addVariable(R_VARIABLE_STRESS_SHEAR);
-
-        this->pModel->getVariable(shearStressPos).getVariableData().setMinMaxDisplayValue(
-                    RStatistics::findMinimumValue(this->elementShearStress),
-                    RStatistics::findMaximumValue(this->elementShearStress));
-    }
-    RVariable &shearStress =  this->pModel->getVariable(shearStressPos);
-
-    shearStress.setApplyType(R_VARIABLE_APPLY_ELEMENT);
-    shearStress.resize(1,this->pModel->getNElements());
-    for (uint i=0;i<this->pModel->getNElements();i++)
-    {
-        shearStress.setValue(0,i,this->elementShearStress[i]);
-    }
+    storeStress(R_VARIABLE_STRESS_NORMAL,this->elementNormalStress,this->nodeNormalStress);
+    storeStress(R_VARIABLE_STRESS_SHEAR,this->elementShearStress,this->nodeShearStress);
 
     // Force
     uint forcePos = this->pModel->findVariable(R_VARIABLE_FORCE);
@@ -3150,4 +3220,9 @@ void RSolverStress::applyLocalRotations(unsigned int elementID, RRVector &fe)
         RRMatrix::mlt(Tt,fe,fetmp);
         fe = fetmp;
     }
+}
+
+bool RSolverStress::supportsSecondOrder() const
+{
+    return true;
 }

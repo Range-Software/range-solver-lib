@@ -74,6 +74,7 @@ void RSolverMesh::prepare()
     this->meshInput.setUseTetGenInputParams(false);
     this->meshInput.setVolumeConstraint(maxVolume);
     this->meshInput.setVolumeMesh(true);
+    this->meshInput.setElementOrder(this->pModel->findElementOrder());
 }
 
 void RSolverMesh::solve()
@@ -106,4 +107,9 @@ void RSolverMesh::store()
 void RSolverMesh::statistics()
 {
 
+}
+
+bool RSolverMesh::supportsSecondOrder() const
+{
+    return true;
 }

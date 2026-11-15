@@ -23,6 +23,12 @@ Each physics solver derives from `RSolverGeneric` and operates on an `RModel` fr
 
 The top-level `RSolver` class owns the solver map and orchestrates multi-physics execution.
 
+### Second order elements
+
+`RSolverHeat`, `RSolverStress` (static, transient and modal) and `RSolverPotential` compute with second order elements (`R_ELEMENT_TETRA2`, `R_ELEMENT_TRI2`, `R_ELEMENT_TRUSS2`) using their own shape functions, so they represent quadratic fields exactly. `RSolverMesh` generates the new mesh with elements of the order the model has.
+
+The other solvers do not support second order elements (`RSolverGeneric::supportsSecondOrder()` returns false). For them the elements are replaced by first order ones made of their corner nodes while the solver runs: nodes in the middle of edges are left out of the solution, and once it is computed, values of the solver's node variables there are interpolated from both ends of their edge. The model keeps its second order elements, also in written result files, and results of other solvers at those nodes are not changed.
+
 ## Linear System Solvers
 
 `RMatrixSolver` wraps iterative solvers for sparse systems assembled by the physics solvers:

@@ -813,3 +813,8 @@ void RSolverPotential::assemblyMatrix(unsigned int elementID, const RRMatrix &Ke
         }
     }
 }
+
+bool RSolverPotential::supportsSecondOrder() const
+{
+    return true;
+}
