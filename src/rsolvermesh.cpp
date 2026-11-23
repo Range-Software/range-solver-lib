@@ -71,7 +71,6 @@ void RSolverMesh::prepare()
     this->meshInput.setReconstruct(true);
     this->meshInput.setSizeFunctionValues(meshSizeFunction);
     this->meshInput.setUseSizeFunction(true);
-    this->meshInput.setUseTetGenInputParams(false);
     this->meshInput.setVolumeConstraint(maxVolume);
     this->meshInput.setVolumeMesh(true);
     this->meshInput.setElementOrder(this->pModel->findElementOrder());
