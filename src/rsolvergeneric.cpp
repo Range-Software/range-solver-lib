@@ -267,8 +267,8 @@ void RSolverGeneric::updateOldRecords(const RTimeSolver &rTimeSolver, const QStr
 {
     if (rTimeSolver.getEnabled())
     {
-        // Update previous records.
-        for (unsigned int i=0;i<=rTimeSolver.getCurrentTimeStep();i++)
+        // Update previous records. They are numbered from 1.
+        for (unsigned int i=1;i<=rTimeSolver.getCurrentTimeStep();i++)
         {
             QString fileName = RFileUtils::findFileNameWithTimeStep(modelFileName,i);
 
@@ -282,11 +282,11 @@ void RSolverGeneric::updateOldRecords(const RTimeSolver &rTimeSolver, const QStr
                 model.getTimeSolver().setInputNTimeSteps(rTimeSolver.getInputNTimeSteps());
                 model.getTimeSolver().setInputStartTime(rTimeSolver.getInputStartTime());
                 model.getTimeSolver().setInputTimeStepSize(rTimeSolver.getInputTimeStepSize());
-                model.write(fileName);
 
-                // Record of an older version was written under its new name.
+                // Record of an older version is written under its new name. Model file is left as it is.
                 const QString newFileName = RFileUtils::getFileNameWithTimeStep(modelFileName,i);
-                if (fileName != newFileName && RFileUtils::fileExists(newFileName))
+                model.writeRecord(newFileName);
+                if (fileName != newFileName)
                 {
                     RFileUtils::remove(fileName);
                 }

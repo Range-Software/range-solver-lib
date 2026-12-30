@@ -25,6 +25,8 @@
 
 - Records of time steps have 8 digits in their file names. When a solution is restarted,
   records of older versions with 5 digits are renamed
+- Updating records when a solution is restarted does not change the model file
+- Added unit test `tst_records`
 
 ### Bug fixes
 

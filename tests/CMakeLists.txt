@@ -9,6 +9,7 @@ set(CMAKE_AUTOMOC ON)
 
 set(range_solver_lib_tests
     tst_scales
+    tst_records
     tst_local_rotation
     tst_iteration_info_value
     tst_matrix_solver
