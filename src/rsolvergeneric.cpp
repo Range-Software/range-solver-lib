@@ -270,7 +270,7 @@ void RSolverGeneric::updateOldRecords(const RTimeSolver &rTimeSolver, const QStr
         // Update previous records.
         for (unsigned int i=0;i<=rTimeSolver.getCurrentTimeStep();i++)
         {
-            QString fileName = RFileUtils::getFileNameWithTimeStep(modelFileName,i);
+            QString fileName = RFileUtils::findFileNameWithTimeStep(modelFileName,i);
 
             if (RFileUtils::fileExists(fileName))
             {
@@ -283,14 +283,21 @@ void RSolverGeneric::updateOldRecords(const RTimeSolver &rTimeSolver, const QStr
                 model.getTimeSolver().setInputStartTime(rTimeSolver.getInputStartTime());
                 model.getTimeSolver().setInputTimeStepSize(rTimeSolver.getInputTimeStepSize());
                 model.write(fileName);
+
+                // Record of an older version was written under its new name.
+                const QString newFileName = RFileUtils::getFileNameWithTimeStep(modelFileName,i);
+                if (fileName != newFileName && RFileUtils::fileExists(newFileName))
+                {
+                    RFileUtils::remove(fileName);
+                }
             }
         }
         // Delete records which will be computed again.
         for (unsigned int i=rTimeSolver.getCurrentTimeStep();i<rTimeSolver.getNTimeSteps();i++)
         {
-            QString fileName = RFileUtils::getFileNameWithTimeStep(modelFileName,i+1);
+            const QStringList fileNames = RFileUtils::findFilesWithTimeStep(modelFileName,i+1);
 
-            if (RFileUtils::fileExists(fileName))
+            for (const QString &fileName : fileNames)
             {
                 RLogger::info("Removing model file \'%s\'\n",fileName.toUtf8().constData());
                 try

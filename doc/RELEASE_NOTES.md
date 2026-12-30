@@ -21,6 +21,11 @@
 - **RSolverHeat** spreads the load of surface convection with shape functions instead of
   equal shares. The result is the same for first order elements
 
+#### Model records
+
+- Records of time steps have 8 digits in their file names. When a solution is restarted,
+  records of older versions with 5 digits are renamed
+
 ### Bug fixes
 
 - Prescribed temperatures, electric and velocity potentials and particle concentrations were
