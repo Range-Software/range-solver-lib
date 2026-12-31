@@ -24,22 +24,24 @@ class RSolverFluidParticle : public RSolverGeneric
         RRVector elementMassTransferCoefficient;
         //! Element ambient particle concentration.
         RRVector elementAmbientConcentration;
-        //! Element velocity.
-        RSolverCartesianVector<RRVector> elementVelocity;
 
         //! Stream velocity.
         double streamVelocity;
 
         //! Node particle concentration.
         RRVector nodeConcentration;
+        //! Node particle concentration at the end of the previous time step.
+        RRVector nodeConcentrationOld;
+        //! Time step for which the previous concentration was stored.
+        uint concentrationOldTimeStep;
+        //! Norm of the concentration found by the previous solve.
+        double concentrationNorm;
         //! Node particle rate.
         RRVector nodeRate;
         //! Node velocity.
         RSolverCartesianVector<RRVector> nodeVelocity;
 
-        //! Element density.
-        RRVector elementDensity;
-        //! Element density.
+        //! Element diffusion coefficient.
         RRVector elementDiffusion;
 
         //! Maximum saturation (scaled), zero if saturation is not limited.
@@ -134,6 +136,10 @@ class RSolverFluidParticle : public RSolverGeneric
 
         //! Compute tetrahedra element matrix.
         void computeElementConstantDerivative(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidParticleMatrixContainer> &matrixManager);
+
+        //! Combine integrated element terms to element matrix system.
+        //! Advection is upwinded so that no new maxima and minima are created.
+        void combineElementTerms(FluidParticleMatrixContainer &matrixContainer, RRMatrix &Ae, RRVector &be, const RElement &element) const;
 
         //! Assembly matrix.
         void assemblyMatrix(unsigned int elementID, const RRMatrix &Ae, const RRVector &be);

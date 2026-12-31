@@ -235,6 +235,14 @@ class RSolverGeneric
                              RRVector &variableValues,
                              double defaultValue) const;
 
+        //! Set values of unknown nodes to the end of the previous time step.
+        //! A problem can be solved many times in one time step (iterations of a task group). Every such
+        //! solve has to start from the same state, otherwise each of them would advance the solution by
+        //! a whole time step. The first solve of a time step stores the state, the following ones
+        //! restore it. Nodes which are not solved for (see node book) are left as they are, they are
+        //! prescribed or belong to another solver of the same variable.
+        void restorePreviousTimeStep(RRVector &nodeValues, RRVector &nodeValuesOld, uint &oldTimeStep) const;
+
         //! Sunc values with shared data.
         void syncShared(const QString &keyName, RRVector &values);
 

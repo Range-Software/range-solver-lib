@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 
 #include <omp.h>
 
@@ -13,18 +15,13 @@ class FluidParticleMatrixContainer
         bool initialized;
 
         // Element level matricies
-        RRMatrix me;    // m
-        RRMatrix ce;    // c
-        RRMatrix ke;    // k
-        RRMatrix cte;   // c~ (SUPG weighted mass)
-        RRMatrix kte;   // k~ (SUPG streamline diffusion)
-        RRMatrix re;    // r (saturation limited source)
-        RRMatrix vb;    // v_k . grad(N_n) with nodal velocity v_k
+        RRMatrix ce;    // c (advection)
+        RRMatrix ke;    // k (diffusion)
 
         // Element level vectors
+        RRVector mv;    // m (lumped mass)
+        RRVector rv;    // r (lumped saturation limited source)
         RRVector fv;    // f
-        RRVector vdiv;
-        RRVector sv;    // node saturation coefficients
 
     public:
 
@@ -35,69 +32,32 @@ class FluidParticleMatrixContainer
 
         void resize(uint nen)
         {
-            this->me.resize(nen,nen,0.0);
             this->ce.resize(nen,nen,0.0);
             this->ke.resize(nen,nen,0.0);
-            this->cte.resize(nen,nen,0.0);
-            this->kte.resize(nen,nen,0.0);
-            this->re.resize(nen,nen,0.0);
-            this->vb.resize(nen,nen,0.0);
 
+            this->mv.resize(nen,0.0);
+            this->rv.resize(nen,0.0);
             this->fv.resize(nen,0.0);
-            this->vdiv.resize(nen,0.0);
-            this->sv.resize(nen,0.0);
 
             this->initialized = true;
         }
 
         void clear()
         {
-            this->me.fill(0.0);
             this->ce.fill(0.0);
             this->ke.fill(0.0);
-            this->cte.fill(0.0);
-            this->kte.fill(0.0);
-            this->re.fill(0.0);
-            this->vb.fill(0.0);
 
+            this->mv.fill(0.0);
+            this->rv.fill(0.0);
             this->fv.fill(0.0);
-            this->vdiv.fill(0.0);
-            this->sv.fill(0.0);
         }
 };
-
-//! Compute SUPG stabilization parameter (Shakib, Tezduyar)
-//!   tau = [ (2/dt)^2 + (2|v|/h)^2 + C (4k/h^2)^2 ]^(-1/2), C = 9 for linear elements
-//! Time step term keeps tau <= dt/2. Without it tau = h/(2|v|) grows without bound as the element
-//! Courant number |v|dt/h drops, while the SUPG weighted mass term tau*(v.grad(N))*N stays at full
-//! strength regardless of |v|. In slow and recirculating flow this destabilizes the solution.
-//! Diffusion term with C = 9 gives tau -> h^2/(12k), the limit of the nodally exact 1D parameter
-//! (h/(2|v|)) * (coth(Pe) - 1/Pe), Pe = |v|h/(2k), when diffusion dominates.
-//! Zero time step size means steady problem.
-static double computeSupgParameter(double h, double mvh, double k, double dt)
-{
-    if (mvh <= 0.0 || h <= 0.0)
-    {
-        // No streamline direction - no streamline upwinding.
-        return 0.0;
-    }
-
-    double tauInv2 = std::pow(2.0 * mvh / h, 2);
-    if (dt > 0.0)
-    {
-        tauInv2 += std::pow(2.0 / dt, 2);
-    }
-    if (k > 0.0)
-    {
-        tauInv2 += 9.0 * std::pow(4.0 * k / (h * h), 2);
-    }
-
-    return 1.0 / std::sqrt(tauInv2);
-}
 
 RSolverFluidParticle::RSolverFluidParticle(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
     , streamVelocity(1.0)
+    , concentrationOldTimeStep(RConstants::eod)
+    , concentrationNorm(0.0)
     , maximumSaturation(0.0)
     , cvgC(0.0)
     , statsCounter(0)
@@ -217,7 +177,8 @@ void RSolverFluidParticle::prepare()
     }
 
     this->generateNodeVariableVector(R_VARIABLE_PARTICLE_CONCENTRATION,this->elementConcentration,concentrationSetValues,this->nodeConcentration,this->firstRun,this->firstRun);
-    this->generateMaterialVecor(RMaterialProperty::Density,this->elementDensity);
+    this->concentrationNorm = RRVector::euclideanNorm(this->nodeConcentration);
+    this->restorePreviousTimeStep(this->nodeConcentration,this->nodeConcentrationOld,this->concentrationOldTimeStep);
     // Model is downscaled at this point - diffusion coefficient [m^2/s] must be scaled as well.
     double diffusionCoefficient = std::max(this->pModel->getProblemSetup().getParticleSetup().getDiffusionCoefficient(),0.0)
                                 * std::pow(this->scales.getMetre(),2) / this->scales.getSecond();
@@ -240,10 +201,6 @@ void RSolverFluidParticle::prepare()
     {
         this->checkMaximumSaturation();
     }
-
-    this->pModel->convertNodeToElementVector(this->nodeVelocity.x,this->elementVelocity.x);
-    this->pModel->convertNodeToElementVector(this->nodeVelocity.y,this->elementVelocity.y);
-    this->pModel->convertNodeToElementVector(this->nodeVelocity.z,this->elementVelocity.z);
 
     if (this->meshChanged)
     {
@@ -381,8 +338,6 @@ void RSolverFluidParticle::solve()
     this->updateStopWatch.reset();
     this->updateStopWatch.resume();
 
-    double cOld = RRVector::euclideanNorm(this->nodeConcentration);
-
     for (uint i=0;i<this->pModel->getNNodes();i++)
     {
         uint position = 0;
@@ -395,7 +350,7 @@ void RSolverFluidParticle::solve()
 
     double c = RRVector::euclideanNorm(this->nodeConcentration);
 
-    this->cvgC = (c - cOld) / this->scales.findScaleFactor(R_VARIABLE_PARTICLE_CONCENTRATION);
+    this->cvgC = (c - this->concentrationNorm) / this->scales.findScaleFactor(R_VARIABLE_PARTICLE_CONCENTRATION);
 
     this->updateStopWatch.pause();
 
@@ -579,15 +534,14 @@ void RSolverFluidParticle::computeSurfaceElement(unsigned int elementID, RRMatri
     // Mass transfer (Robin) - flux entering the domain q = beta * (cInf - C).
     //
     // Backflow - flow entering through a free boundary, typically backflow at a pressure outlet, carries
-    // no prescribed concentration. The Galerkin advection term then feeds energy into the solution there,
-    // -0.5 * int( v.n * C^2 ) > 0 for v.n < 0, and it grows without bound. Such flow is treated as an
-    // inflow of clean fluid by the weak term
+    // no prescribed concentration. Advection alone would let it carry in whatever concentration the
+    // boundary nodes have. Such flow is treated as an inflow of clean fluid by the weak term
     //   int( b * C * w ),  b = sum( N_o * max(-v_o.n,0) )
-    // which turns that boundary contribution into dissipation. It is lumped by rows of the consistent
-    // matrix, r_n = int( N_n * b ), which dominates the consistent term as b >= max(-v.n,0) and so
-    // the energy fed in. Lumping with the nodal value alone would leave nodes with zero velocity - a
-    // no-slip edge of the outlet - undamped, while backflow at neighbouring nodes feeds them. Outflow and walls (v.n >= 0) are not
-    // affected. Combined with a particle flux or mass transfer, the inflow carries the prescribed flux.
+    // It is lumped by rows of the consistent matrix, r_n = int( N_n * b ), so that nodes with zero
+    // velocity - a no-slip edge of the outlet - are flushed by backflow at neighbouring nodes as well.
+    // Being a numerical treatment it is always fully implicit, so that it can not turn concentration
+    // negative. Outflow and walls (v.n >= 0) are not affected. Combined with a particle flux or mass
+    // transfer, the inflow carries the prescribed flux.
     // Backflow is applied only on the boundary of the computed volume, flux and mass transfer on an
     // internal face act as a sheet source.
     //
@@ -671,16 +625,16 @@ void RSolverFluidParticle::computeSurfaceElement(unsigned int elementID, RRMatri
     for (uint m=0;m<nen;m++)
     {
         uint nodeID = element.getNodeId(m);
-        double r = (beta + sq) * nodeArea + rb[m];
+        double r = (beta + sq) * nodeArea;
         double f = (q + beta * cInf) * nodeArea;
         if (unsteady)
         {
-            Ae[m][m] = alpha * dt * r;
+            Ae[m][m] = dt * (alpha * r + rb[m]);
             be[m] = dt * f - (1.0 - alpha) * dt * r * this->nodeConcentration[nodeID];
         }
         else
         {
-            Ae[m][m] = r;
+            Ae[m][m] = r + rb[m];
             be[m] = f;
         }
     }
@@ -700,330 +654,165 @@ void RSolverFluidParticle::computeElement(unsigned int elementID, RRMatrix &Ae, 
 
 void RSolverFluidParticle::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidParticleMatrixContainer> &matrixManager)
 {
-    bool unsteady = (this->pModel->getTimeSolver().getEnabled());
-
     const RElement &element = this->pModel->getElement(elementID);
     uint nen = element.size();
     uint nInp = RElement::getNIntegrationPoints(element.getType());
 
-    double ro = this->elementDensity[elementID];
     double k = this->elementDiffusion[elementID];
 
-    double ca = ro;
-    ca = 1.0; // Seems like density should not be part of calculation
-
-    Ae.fill(0.0);
-    be.fill(0.0);
-
-    FluidParticleMatrixContainer &matrixCotainer = matrixManager.getMatricies(element.getType());
-    matrixCotainer.clear();
-
-    // Element level matricies
-    RRMatrix &me = matrixCotainer.me;
-    RRMatrix &ce = matrixCotainer.ce;
-    RRMatrix &ke = matrixCotainer.ke;
-    RRMatrix &cte = matrixCotainer.cte;
-    RRMatrix &kte = matrixCotainer.kte;
-    RRMatrix &re = matrixCotainer.re;
-
-    // Element level vectors
-    RRVector &fv = matrixCotainer.fv;
-
-    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
-    double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
-
-    // Element level input -------------------------------------------
-    RR3Vector ve(this->elementVelocity.x[elementID],
-                 this->elementVelocity.y[elementID],
-                 this->elementVelocity.z[elementID]);
-    // element level velocity magnitude
-    double mvh = ve.length();
-    // element level velocity direction
-    RR3Vector s(ve);
-    s.normalize();
-    // node level saturation coefficients
-    RRVector &sv = matrixCotainer.sv;
-    for (uint n=0;n<nen;n++)
-    {
-        sv[n] = this->computeNodeSaturationCoefficient(element.getNodeId(n));
-    }
+    FluidParticleMatrixContainer &matrixContainer = matrixManager.getMatricies(element.getType());
+    matrixContainer.clear();
 
     for (uint intPoint=0;intPoint<nInp;intPoint++)
     {
         const RElementShapeFunction &shapeFunc = RElement::getShapeFunction(element.getType(),intPoint);
         const RRVector &N = shapeFunc.getN();
         const RRMatrix &B = this->shapeDerivations[elementID]->getDerivative(intPoint);
-        double detJ = this->shapeDerivations[elementID]->getJacobian(intPoint);
+        double integValue = std::fabs(this->shapeDerivations[elementID]->getJacobian(intPoint)) * shapeFunc.getW();
 
-        double integValue = detJ * shapeFunc.getW();
-
-        // Continuous (interpolated) velocity and its divergence at integration point for the Galerkin
-        // advection term, see computeElementConstantDerivative().
-        RR3Vector vip(0.0,0.0,0.0);
-        double divV = 0.0;
+        // Velocity at integration point
+        RR3Vector v(0.0,0.0,0.0);
         for (uint n=0;n<nen;n++)
         {
             uint nodeID = element.getNodeId(n);
-            RR3Vector vn(this->nodeVelocity.x[nodeID],this->nodeVelocity.y[nodeID],this->nodeVelocity.z[nodeID]);
-            vip[0] += N[n] * vn[0];
-            vip[1] += N[n] * vn[1];
-            vip[2] += N[n] * vn[2];
-            divV += B[n][0] * vn[0] + B[n][1] * vn[1] + B[n][2] * vn[2];
-        }
-
-        // advection operator (v . grad N)
-        RRVector &vdiv = matrixCotainer.vdiv;
-        vdiv.fill(0.0);
-        // element length scale
-        double h = 0.0;
-
-        for (uint m=0;m<nen;m++)
-        {
-            vdiv[m] += ve[0] * B[m][0] + ve[1] * B[m][1] + ve[2] * B[m][2];
-            h += std::fabs(s[0]*B[m][0] + s[1]*B[m][1] + s[2]*B[m][2]);
-        }
-        if (h != 0.0)
-        {
-            h = 2.0/h;
-        }
-        // SUPG stabilization parameter
-        double Tsupg = computeSupgParameter(h,mvh,k,unsteady ? dt : 0.0);
-
-        // Particle rate at integration point
-        double fip = 0.0;
-        // Saturation coefficient at integration point
-        double sip = 0.0;
-        for (uint n=0;n<nen;n++)
-        {
-            fip += this->nodeRate[element.getNodeId(n)] * N[n];
-            sip += sv[n] * N[n];
+            v[0] += N[n] * this->nodeVelocity.x[nodeID];
+            v[1] += N[n] * this->nodeVelocity.y[nodeID];
+            v[2] += N[n] * this->nodeVelocity.z[nodeID];
         }
 
         for (uint m=0;m<nen;m++)
         {
             for (uint n=0;n<nen;n++)
             {
-                // m matrix
-                me[m][n] = unsteady ? ca * N[m] * N[n] : 0.0;
-                // c matrix (advective form with divergence sink)
-                ce[m][n] = ca * N[m] * (  vip[0] * B[n][0] + vip[1] * B[n][1] + vip[2] * B[n][2]
-                                        + 0.5 * std::max(divV,0.0) * N[n]);
-                // k matrix
-                ke[m][n] = k * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
-                // c~ matrix
-                cte[m][n] = unsteady ? Tsupg * ca * vdiv[m] * N[n] : 0.0;
-                // k~ matrix
-                kte[m][n] = Tsupg * ca * vdiv[m] * vdiv[n];
-                // r matrix (SUPG weighted saturation limit, Galerkin part is added below)
-                re[m][n] = Tsupg * vdiv[m] * sip * N[n];
+                matrixContainer.ce[m][n] += integValue * N[m] * (v[0] * B[n][0] + v[1] * B[n][1] + v[2] * B[n][2]);
+                matrixContainer.ke[m][n] += integValue * k * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
             }
-            // r matrix (Galerkin saturation limit lumped same as the source so that it cancels the source at saturation)
-            re[m][m] += sv[m] * N[m];
-            // f vector (Galerkin + SUPG weighted source)
-            fv[m] = this->nodeRate[element.getNodeId(m)] * N[m] + Tsupg * vdiv[m] * fip;
-        }
-
-        // Assembly element level matrixes
-        for (uint m=0;m<nen;m++)
-        {
-            for (uint n=0;n<nen;n++)
-            {
-                if (unsteady)
-                {
-                    Ae[m][n] += integValue * (  me[m][n] + cte[m][n]
-                                              + alpha * dt * (ce[m][n] + ke[m][n] + kte[m][n] + re[m][n]));
-                }
-                else
-                {
-                    Ae[m][n] += integValue * (ce[m][n] + ke[m][n] + kte[m][n] + re[m][n]);
-                }
-            }
-            if (unsteady)
-            {
-                be[m] += integValue * dt * fv[m];
-                for (uint n=0;n<nen;n++)
-                {
-                    be[m] += integValue
-                           * (me[m][n] + cte[m][n] - (1.0 - alpha) * dt * (ce[m][n] + ke[m][n] + kte[m][n] + re[m][n]))
-                           * this->nodeConcentration[element.getNodeId(n)];
-                }
-            }
-            else
-            {
-                be[m] += integValue * fv[m];
-            }
+            uint nodeID = element.getNodeId(m);
+            matrixContainer.mv[m] += integValue * N[m];
+            matrixContainer.rv[m] += integValue * N[m] * this->computeNodeSaturationCoefficient(nodeID);
+            matrixContainer.fv[m] += integValue * N[m] * this->nodeRate[nodeID];
         }
     }
+
+    this->combineElementTerms(matrixContainer,Ae,be,element);
 }
 
 void RSolverFluidParticle::computeElementConstantDerivative(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidParticleMatrixContainer> &matrixManager)
 {
-    bool unsteady = (this->pModel->getTimeSolver().getEnabled());
-
     const RElement &element = this->pModel->getElement(elementID);
     uint nen = element.size();
 
-    double ro = this->elementDensity[elementID];
     double k = this->elementDiffusion[elementID];
 
-    double ca = ro;
-    ca = 1.0; // Seems like density should not be part of calculation
-
-    Ae.fill(0.0);
-    be.fill(0.0);
-
-    FluidParticleMatrixContainer &matrixCotainer = matrixManager.getMatricies(element.getType());
-    matrixCotainer.clear();
-
-    // Element level matricies
-    RRMatrix &me = matrixCotainer.me;
-    RRMatrix &ce = matrixCotainer.ce;
-    RRMatrix &ke = matrixCotainer.ke;
-    RRMatrix &cte = matrixCotainer.cte;
-    RRMatrix &kte = matrixCotainer.kte;
-    RRMatrix &re = matrixCotainer.re;
-
-    // Element level vectors
-    RRVector &fv = matrixCotainer.fv;
-
-    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
-    double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
-
-    // Element level input -------------------------------------------
-    RR3Vector ve(this->elementVelocity.x[elementID],
-                 this->elementVelocity.y[elementID],
-                 this->elementVelocity.z[elementID]);
-    // element level velocity magnitude
-    double mvh = ve.length();
-    // element level velocity direction
-    RR3Vector s(ve);
-    s.normalize();
-    // node level saturation coefficients
-    RRVector &sv = matrixCotainer.sv;
-    for (uint n=0;n<nen;n++)
-    {
-        sv[n] = this->computeNodeSaturationCoefficient(element.getNodeId(n));
-    }
+    FluidParticleMatrixContainer &matrixContainer = matrixManager.getMatricies(element.getType());
+    matrixContainer.clear();
 
     const RRVector &iN = RElement::getMassVector(element.getType());
     const RRMatrix &iNiN = RElement::getMassMatrix(element.getType());
     double wt = RElement::getTotalWeightFactor(element.getType());
     const RRMatrix &B = this->shapeDerivations[elementID]->getDerivative(0);
-
-    // advection operator (v . grad N)
-    RRVector &vdiv = matrixCotainer.vdiv;
-    vdiv.fill(0.0);
-    // element length scale
-    double h = 0.0;
+    double detJ = std::fabs(this->shapeDerivations[elementID]->getJacobian(0));
 
     for (uint m=0;m<nen;m++)
     {
-        vdiv[m] += ve[0] * B[m][0] + ve[1] * B[m][1] + ve[2] * B[m][2];
-        h += std::fabs(s[0]*B[m][0] + s[1]*B[m][1] + s[2]*B[m][2]);
-    }
-    if (h != 0.0)
-    {
-        h = 2.0/h;
-    }
-    // SUPG stabilization parameter
-    double Tsupg = computeSupgParameter(h,mvh,k,unsteady ? dt : 0.0);
-
-    // Galerkin advection term in advective form with continuous (nodal) velocity and a divergence sink,
-    //   int( N_m * ( v . grad(C) + 0.5 * max(div(v),0) * C ) )
-    // Discrete velocity of the flow solution is not exactly divergence free (on coarse meshes div(v) of
-    // tens of 1/s is common). Advection with an element-constant velocity, whose normal component jumps
-    // across element faces, can create energy - with little SUPG diffusion (small time step) the
-    // solution then grows without bound. With continuous velocity the face contributions cancel and
-    //   int( C * v . grad(C) ) = 0.5 * int( v.n * C^2 ) - 0.5 * int( div(v) * C^2 )
-    // so only expanding flow (div(v) > 0) creates energy. The sink 0.5 * max(div(v),0) * C cancels it,
-    // while in converging flow (div(v) < 0) no term is added - the skew-symmetric form
-    // 0.5 * div(v) * C would act there as a source and pile the contaminant up next to walls. Energy
-    // then only decreases apart from the boundary term. For a divergence free velocity the sink vanishes.
-    RRMatrix &vb = matrixCotainer.vb;
-    double divV = 0.0;
-    for (uint o=0;o<nen;o++)
-    {
-        uint nodeID = element.getNodeId(o);
-        RR3Vector vo(this->nodeVelocity.x[nodeID],this->nodeVelocity.y[nodeID],this->nodeVelocity.z[nodeID]);
+        // Integral of velocity weighted with shape function of node m
+        RR3Vector v(0.0,0.0,0.0);
+        for (uint o=0;o<nen;o++)
+        {
+            uint nodeID = element.getNodeId(o);
+            v[0] += iNiN[m][o] * this->nodeVelocity.x[nodeID];
+            v[1] += iNiN[m][o] * this->nodeVelocity.y[nodeID];
+            v[2] += iNiN[m][o] * this->nodeVelocity.z[nodeID];
+        }
         for (uint n=0;n<nen;n++)
         {
-            vb[o][n] = vo[0] * B[n][0] + vo[1] * B[n][1] + vo[2] * B[n][2];
+            matrixContainer.ce[m][n] = detJ * (v[0] * B[n][0] + v[1] * B[n][1] + v[2] * B[n][2]);
+            matrixContainer.ke[m][n] = detJ * k * wt * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
         }
-        divV += vb[o][o];
+        uint nodeID = element.getNodeId(m);
+        matrixContainer.mv[m] = detJ * iN[m];
+        matrixContainer.rv[m] = detJ * iN[m] * this->computeNodeSaturationCoefficient(nodeID);
+        matrixContainer.fv[m] = detJ * iN[m] * this->nodeRate[nodeID];
     }
 
-    // Integral of particle rate over the element (reference coordinates)
-    double fInt = 0.0;
-    for (uint n=0;n<nen;n++)
-    {
-        fInt += this->nodeRate[element.getNodeId(n)] * iN[n];
-    }
+    this->combineElementTerms(matrixContainer,Ae,be,element);
+}
+
+void RSolverFluidParticle::combineElementTerms(FluidParticleMatrixContainer &matrixContainer, RRMatrix &Ae, RRVector &be, const RElement &element) const
+{
+    // Advection is in advective form, int( N_m * v . grad(C) ). Discrete velocity of the flow solution is
+    // not exactly divergence free (on coarse meshes div(v) of units to tens of 1/s is common). In this form
+    // a uniform concentration stays uniform for any velocity, so such flow neither creates nor removes
+    // particles where the concentration does not change.
+    //
+    // Galerkin advection alone is not stable. Its matrix has positive off-diagonal terms, through which a
+    // high concentration in one node lowers it in another one. They are removed by artificial diffusion
+    // between each pair of nodes (discrete upwinding), as small as possible:
+    //   d_mn = max( 0, c_mn + min(k_mn,0), c_nm + min(k_nm,0) )
+    // Physical diffusion counts towards it, no diffusion is added where it is strong enough on its own.
+    // Rows of the added matrix sum to zero. With lumped mass each new nodal value is a weighted average of
+    // its neighbours and its previous value, plus sources, and so no new maxima or minima appear.
+    uint nen = element.size();
+
+    RRMatrix &ce = matrixContainer.ce;
+    const RRMatrix &ke = matrixContainer.ke;
+    const RRVector &mv = matrixContainer.mv;
+    const RRVector &rv = matrixContainer.rv;
+    const RRVector &fv = matrixContainer.fv;
 
     for (uint m=0;m<nen;m++)
     {
-        for (uint n=0;n<nen;n++)
+        for (uint n=m+1;n<nen;n++)
         {
-            // m matrix
-            me[m][n] = unsteady ? ca * iNiN[m][n] : 0.0;
-            // c matrix (advective form with divergence sink)
-            ce[m][n] = 0.5 * std::max(divV,0.0) * iNiN[m][n];
-            for (uint o=0;o<nen;o++)
-            {
-                ce[m][n] += iNiN[m][o] * vb[o][n];
-            }
-            ce[m][n] *= ca;
-            // k matrix
-            ke[m][n] = k * wt * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
-            // c~ matrix
-            cte[m][n] = unsteady ? Tsupg * ca * vdiv[m] * iN[n] : 0.0;
-            // k~ matrix
-            kte[m][n] = Tsupg * ca * vdiv[m] * vdiv[n] * wt;
-            // r matrix (SUPG weighted saturation limit, Galerkin part is added below)
-            re[m][n] = 0.0;
-            for (uint o=0;o<nen;o++)
-            {
-                re[m][n] += Tsupg * vdiv[m] * sv[o] * iNiN[o][n];
-            }
+            double d = std::max(0.0,std::max(ce[m][n] + std::min(ke[m][n],0.0),
+                                             ce[n][m] + std::min(ke[n][m],0.0)));
+            ce[m][n] -= d;
+            ce[n][m] -= d;
+            ce[m][m] += d;
+            ce[n][n] += d;
         }
-        // r matrix (Galerkin saturation limit lumped same as the source so that it cancels the source at saturation)
-        re[m][m] += sv[m] * iN[m];
-        // f vector (Galerkin + SUPG weighted source)
-        fv[m] = this->nodeRate[element.getNodeId(m)] * iN[m] + Tsupg * vdiv[m] * fInt;
     }
 
-    // Assembly element level matrixes
-    for (uint m=0;m<nen;m++)
+    if (!this->pModel->getTimeSolver().getEnabled())
     {
-        for (uint n=0;n<nen;n++)
+        for (uint m=0;m<nen;m++)
         {
-            if (unsteady)
-            {
-                Ae[m][n] = me[m][n] + cte[m][n]
-                         + alpha * dt * (ce[m][n] + ke[m][n] + kte[m][n] + re[m][n]);
-            }
-            else
-            {
-                Ae[m][n] = ce[m][n] + ke[m][n] + kte[m][n] + re[m][n];
-            }
-        }
-        if (unsteady)
-        {
-            be[m] = dt * fv[m];
             for (uint n=0;n<nen;n++)
             {
-                be[m] += (me[m][n] + cte[m][n] - (1.0 - alpha) * dt * (ce[m][n] + ke[m][n] + kte[m][n] + re[m][n]))
-                       * this->nodeConcentration[element.getNodeId(n)];
+                Ae[m][n] = ce[m][n] + ke[m][n];
             }
-        }
-        else
-        {
+            Ae[m][m] += rv[m];
             be[m] = fv[m];
+        }
+        return;
+    }
+
+    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
+    double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
+
+    // Weight of the previous value, m - (1-alpha)*dt*(c+k+r), must not be negative. Where the time step is
+    // too long for that (large Courant number) the element is solved more implicitly.
+    for (uint m=0;m<nen;m++)
+    {
+        double diagonal = dt * (ce[m][m] + ke[m][m] + rv[m]);
+        if (diagonal > mv[m])
+        {
+            alpha = std::max(alpha,1.0 - mv[m] / diagonal);
         }
     }
 
-    double detJ = this->shapeDerivations[elementID]->getJacobian(0);
-    Ae *= detJ;
-    be *= detJ;
+    for (uint m=0;m<nen;m++)
+    {
+        be[m] = dt * fv[m];
+        for (uint n=0;n<nen;n++)
+        {
+            double mass = (m == n) ? mv[m] : 0.0;
+            double rate = ce[m][n] + ke[m][n] + ((m == n) ? rv[m] : 0.0);
+
+            Ae[m][n] = mass + alpha * dt * rate;
+            be[m] += (mass - (1.0 - alpha) * dt * rate) * this->nodeConcentration[element.getNodeId(n)];
+        }
+    }
 }
 
 void RSolverFluidParticle::assemblyMatrix(unsigned int elementID, const RRMatrix &Ae, const RRVector &be)

@@ -219,6 +219,10 @@ private slots:
     void transientBackflowIsBounded();
     void transientConvergingFlowCreatesNoMaximum();
     void transientBackflowAtNoSlipEdgeIsBounded();
+    void repeatedSolveAdvancesOneTimeStep();
+    void transientNonSolenoidalFlowKeepsUniformConcentration();
+    void transientFrontReachesOutlet_data();
+    void transientFrontReachesOutlet();
     void steadyDiffusionIsLinear();
     void steadyFluxDiffusionIsLinear();
     void steadyMassTransferDiffusionIsLinear();
@@ -477,10 +481,12 @@ void TestSolverFluidParticle::steadyAdvectionDiffusionProfile_data()
 {
     QTest::addColumn<double>("pecletNumber");
     QTest::addColumn<double>("tolerance");
-    // Diffusion dominated - SUPG is nearly off.
-    QTest::newRow("Pe = 1") << 1.0 << 1.0e-5;
-    // Advection dominated with boundary layer at the end - SUPG and diffusion combined.
-    QTest::newRow("Pe = 20") << 20.0 << 1.0e-2;
+    // Upwinding is first order accurate: artificial diffusion stays between nodes which physical
+    // diffusion does not couple, such as those along cell diagonals. Tolerances allow for it.
+    // Diffusion dominated.
+    QTest::newRow("Pe = 1") << 1.0 << 2.0e-3;
+    // Advection dominated with boundary layer at the end.
+    QTest::newRow("Pe = 20") << 20.0 << 6.0e-2;
 }
 
 //! Uniform flow along X with diffusion between faces c(0) = 0 and c(1) = 1 has
@@ -525,10 +531,8 @@ void TestSolverFluidParticle::steadyAdvectionDiffusionProfile()
 }
 
 //! Velocity of a stabilised flow solution is not exactly divergence free. Pure advection on it
-//! must not grow on its own: with no flow through the walls the solution may overshoot the
-//! bound f * t locally (the scheme is not monotone), but doubling the run must not do more than
-//! about double the peak. Advection term which is not energy neutral for such a velocity grows
-//! exponentially once the SUPG diffusion is small (small time step).
+//! must not grow on its own: with no flow through the walls no value may exceed what the source
+//! alone gives, f * t.
 void TestSolverFluidParticle::transientNonSolenoidalFlowIsBounded()
 {
     const double particleRate = 1.0; // [kg/(m^3*s)]
@@ -583,17 +587,16 @@ void TestSolverFluidParticle::transientNonSolenoidalFlowIsBounded()
         cMax.push_back(c);
     }
 
-    double cBound = particleRate * dt * double(2*nTimeSteps);
-    QVERIFY2(cMax[1] < 3.0*cMax[0],
-             qPrintable(QString("Peak concentration grows faster than the injected mass: %1 after %2 steps, %3 after %4 steps")
-                        .arg(cMax[0]).arg(nTimeSteps).arg(cMax[1]).arg(2*nTimeSteps)));
-    QVERIFY2(cMax[1] < 5.0*cBound,
-             qPrintable(QString("Peak concentration %1 far beyond the bound f * t = %2").arg(cMax[1]).arg(cBound)));
+    for (uint i=0;i<cMax.size();i++)
+    {
+        double cBound = particleRate * dt * double((i+1)*nTimeSteps);
+        QVERIFY2(cMax[i] < cBound*(1.0+1.0e-6),
+                 qPrintable(QString("Peak concentration %1 exceeds the bound f * t = %2").arg(cMax[i]).arg(cBound)));
+    }
 }
 
 //! Flow entering through a free boundary (backflow at a pressure outlet) carries no prescribed
-//! concentration. Without an inflow treatment the advection boundary term feeds energy into the
-//! solution there and it grows without bound. Here all flow enters through the free face X = 1
+//! concentration and must not bring any into the volume. Here all flow enters through the free face X = 1
 //! and leaves through the free face X = 0; the source sits next to the exit, so the steady
 //! concentration is about f * h / |v| and the field must stay near it.
 void TestSolverFluidParticle::transientBackflowIsBounded()
@@ -639,12 +642,8 @@ void TestSolverFluidParticle::transientBackflowIsBounded()
 }
 
 //! In converging flow (div(v) < 0) a uniform concentration is the exact solution of the advection
-//! equation. The skew-symmetric advection term 0.5 * div(v) * C acts there as a source and the
-//! concentration grows, piling up where a discrete flow field is far from divergence free. Here
-//! the flow converges to the cube centre and is zero on the walls. Next to the walls the flow
-//! expands and the divergence sink lowers the concentration; the gradient it creates is then
-//! steepened by the converging flow and Galerkin advection overshoots - a bounded overshoot (about
-//! 2) is expected, the source of the skew-symmetric form drives it to about 7.
+//! equation. Particles must not pile up where a discrete flow field is far from divergence free.
+//! Here the flow converges to the cube centre and is zero on the walls.
 void TestSolverFluidParticle::transientConvergingFlowCreatesNoMaximum()
 {
     const uint nTimeSteps = 100;
@@ -691,14 +690,13 @@ void TestSolverFluidParticle::transientConvergingFlowCreatesNoMaximum()
         QVERIFY2(std::isfinite(ci),qPrintable(QString("Node %1: non finite concentration").arg(i)));
         cMax = std::max(cMax,ci);
     }
-    QVERIFY2(cMax < 3.0,
+    QVERIFY2(cMax < 1.0+1.0e-6,
              qPrintable(QString("Converging flow creates a maximum: %1, initial value 1").arg(cMax)));
 }
 
 //! Flow enters through the free face X = 1 with a profile that is zero on the face edges, as at a
-//! no-slip wall bordering an outlet with backflow. The energy fed in by the advection boundary
-//! term over a face reaches its edge nodes although their own velocity is zero, so the inflow
-//! treatment must damp them as well. Clean fluid entering through X = 1 flushes the initial
+//! no-slip wall bordering an outlet with backflow. Edge nodes have zero velocity, but the inflow
+//! treatment must reach them as well. Clean fluid entering through X = 1 flushes the initial
 //! concentration out through X = 0; no value may grow beyond the initial one.
 void TestSolverFluidParticle::transientBackflowAtNoSlipEdgeIsBounded()
 {
@@ -746,11 +744,172 @@ void TestSolverFluidParticle::transientBackflowAtNoSlipEdgeIsBounded()
 
     qInfo("Peak concentration %g after %u steps, %g after %u steps",cMax[0],nTimeSteps,cMax[1],2*nTimeSteps);
 
-    // Galerkin advection is not monotone - a bounded overshoot of the initial value is expected,
-    // growth is not.
-    QVERIFY2(cMax[1] < 1.2*cMax[0] && cMax[1] < 3.0,
+    QVERIFY2(cMax[0] < 1.0+1.0e-6 && cMax[1] < 1.0+1.0e-6,
              qPrintable(QString("Concentration grows at the inflow edge: %1 after %2 steps, %3 after %4 steps, initial value 1")
                         .arg(cMax[0]).arg(nTimeSteps).arg(cMax[1]).arg(2*nTimeSteps)));
+}
+
+//! Particles can be solved several times in one time step, as a part of an iterated task group.
+//! Every solve has to start from the end of the previous time step - the result must be the same
+//! as with one solve per time step. Initial concentration is applied only by the very first solve.
+void TestSolverFluidParticle::repeatedSolveAdvancesOneTimeStep()
+{
+    const double particleRate = 1.0; // [kg/(m^3*s)]
+    const double cInitial = 0.5; // [kg/m^3]
+    const uint nTimeSteps = 5;
+    const double dt = 0.1; // [s]
+
+    std::vector<std::vector<double>> c;
+
+    for (uint nSolves : { 1, 3 })
+    {
+        RModel model = buildCube(particleRate,0.0,true);
+
+        RInitialCondition concentrationIc(R_INITIAL_CONDITION_PARTICLE_CONCENTRATION);
+        concentrationIc.getComponent(concentrationIc.findComponentPosition(R_VARIABLE_PARTICLE_CONCENTRATION)).add(0.0,cInitial);
+        model.getVolume(0).addInitialCondition(concentrationIc);
+        model.getVolume(1).addInitialCondition(concentrationIc);
+
+        RProblemTaskItem group;
+        for (uint i=0;i<nSolves;i++)
+        {
+            group.addChild(RProblemTaskItem(R_PROBLEM_FLUID_PARTICLE));
+        }
+        model.setProblemTaskTree(group);
+        setTransient(model,nTimeSteps,dt);
+
+        // Solver clears results on construction, velocity has to be set afterwards.
+        RSolver solver(model,QString(),QString());
+
+        std::vector<RRVector> velocity(3,RRVector(model.getNNodes(),0.0));
+        velocity[0].fill(0.5);
+        setNodeVariable(model,R_VARIABLE_VELOCITY,velocity);
+
+        solver.run();
+
+        std::vector<double> values;
+        for (uint i=0;i<model.getNNodes();i++)
+        {
+            values.push_back(nodeValue(model,R_VARIABLE_PARTICLE_CONCENTRATION,i));
+        }
+        c.push_back(values);
+    }
+
+    QVERIFY(*std::max_element(c[0].begin(),c[0].end()) > cInitial + 0.1*particleRate*dt*double(nTimeSteps));
+    for (uint i=0;i<c[0].size();i++)
+    {
+        QVERIFY2(std::fabs(c[0][i]-c[1][i]) < 1.0e-6,
+                 qPrintable(QString("Node %1: c = %2 with one solve per time step, %3 with three").arg(i).arg(c[0][i]).arg(c[1][i])));
+    }
+}
+
+//! Uniform concentration must stay uniform on a velocity which is far from divergence free -
+//! the solver must neither remove nor create particles there.
+void TestSolverFluidParticle::transientNonSolenoidalFlowKeepsUniformConcentration()
+{
+    const uint nTimeSteps = 100;
+    const double dt = 0.05; // [s]
+    const uint n = 5;
+
+    RModel model = buildCube(0.0,0.0,false,n,n);
+
+    RInitialCondition concentrationIc(R_INITIAL_CONDITION_PARTICLE_CONCENTRATION);
+    concentrationIc.getComponent(concentrationIc.findComponentPosition(R_VARIABLE_PARTICLE_CONCENTRATION)).add(0.0,1.0);
+    model.getVolume(0).addInitialCondition(concentrationIc);
+
+    setTransient(model,nTimeSteps,dt);
+
+    // Solver clears results on construction, velocity has to be set afterwards.
+    RSolver solver(model,QString(),QString());
+
+    std::vector<RRVector> velocity(3,RRVector(model.getNNodes(),0.0));
+    for (uint i=0;i<model.getNNodes();i++)
+    {
+        velocity[0][i] = std::sin(1.7*double(i)+0.3);
+        velocity[1][i] = std::cos(2.3*double(i)+1.1);
+        velocity[2][i] = std::sin(3.1*double(i)+2.0);
+    }
+    setNodeVariable(model,R_VARIABLE_VELOCITY,velocity);
+
+    solver.run();
+
+    for (uint i=0;i<model.getNNodes();i++)
+    {
+        double c = nodeValue(model,R_VARIABLE_PARTICLE_CONCENTRATION,i);
+        QVERIFY2(std::fabs(c-1.0) < 1.0e-6,
+                 qPrintable(QString("Node %1: c = %2, expected 1").arg(i).arg(c)));
+    }
+}
+
+void TestSolverFluidParticle::transientFrontReachesOutlet_data()
+{
+    QTest::addColumn<double>("timeStepSize");
+    // Element size is 0.05 m, mean velocity 1 m/s.
+    QTest::newRow("Courant number 0.2") << 0.01;
+    QTest::newRow("Courant number 10") << 0.5;
+}
+
+//! Particles of concentration 1 enter an empty channel without diffusion. Flow is disturbed so
+//! that its divergence is not zero. The front has to travel down the channel with the flow and
+//! fill all of it, with every value between the initial 0 and the inlet 1.
+void TestSolverFluidParticle::transientFrontReachesOutlet()
+{
+    QFETCH(double,timeStepSize);
+
+    const uint nx = 20;
+    const uint nyz = 3;
+    const double width = 0.15;
+    const double speed = 1.0; // [m/s]
+
+    // Half and five times the time the flow needs to pass the channel.
+    std::vector<double> cEnd;
+    for (double time : { 0.5, 5.0 })
+    {
+        RModel model = buildCube(0.0,0.0,false,nx,nyz,width);
+        addEndFaces(model,nx,nyz,0.0,0.0,false);
+
+        RBoundaryCondition concentrationBc(R_BOUNDARY_CONDITION_PARTICLE_CONCENTRATION);
+        concentrationBc.getComponent(concentrationBc.findComponentPosition(R_VARIABLE_PARTICLE_CONCENTRATION)).add(0.0,1.0);
+        model.getSurface(0).addBoundaryCondition(concentrationBc);
+
+        setTransient(model,uint(std::lround(time/timeStepSize)),timeStepSize);
+
+        // Solver clears results on construction, velocity has to be set afterwards.
+        RSolver solver(model,QString(),QString());
+
+        std::vector<RRVector> velocity(3,RRVector(model.getNNodes(),0.0));
+        for (uint i=0;i<model.getNNodes();i++)
+        {
+            velocity[0][i] = speed * (1.0 + 0.3*std::sin(1.7*double(i)+0.3));
+        }
+        setNodeVariable(model,R_VARIABLE_VELOCITY,velocity);
+
+        solver.run();
+
+        double c = 0.0;
+        uint nEnd = 0;
+        for (uint i=0;i<model.getNNodes();i++)
+        {
+            double ci = nodeValue(model,R_VARIABLE_PARTICLE_CONCENTRATION,i);
+            QVERIFY2(ci > -1.0e-6 && ci < 1.0+1.0e-6,
+                     qPrintable(QString("Node %1: c = %2 is out of range 0 to 1").arg(i).arg(ci)));
+            if (model.getNode(i).getX() > 1.0-1.0e-9)
+            {
+                c += ci;
+                nEnd++;
+            }
+        }
+        cEnd.push_back(c / double(nEnd));
+    }
+
+    qInfo("Mean concentration at the outlet %g after 0.5 s, %g after 5 s",cEnd[0],cEnd[1]);
+
+    // A single implicit step reaches further than the flow does, arrival is checked only for the short time step.
+    if (timeStepSize < 0.05)
+    {
+        QVERIFY2(cEnd[0] < 0.1,qPrintable(QString("Front is too fast: %1 at the outlet").arg(cEnd[0])));
+    }
+    QVERIFY2(cEnd[1] > 0.98,qPrintable(QString("Front does not fill the channel: %1 at the outlet").arg(cEnd[1])));
 }
 
 QTEST_APPLESS_MAIN(TestSolverFluidParticle)

@@ -8,6 +8,7 @@
 
 RSolverAcoustic::RSolverAcoustic(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
+    , oldStateTimeStep(RConstants::eod)
     , harmonic(false)
     , angularFrequency(0.0)
 {
@@ -376,7 +377,24 @@ void RSolverAcoustic::prepare()
     // Remember the state at the beginning of the step before the boundary
     // conditions of the current step overwrite it - the Newmark predictor needs
     // the previous value, also on prescribed nodes.
-    this->nodeVelocityPotentialOld = this->nodeVelocityPotential;
+    // A task group may run the solver several times within one time step. Every
+    // run then has to start from that same state.
+    const uint timeStep = this->pModel->getTimeSolver().getCurrentTimeStep();
+    const bool repeatedSolve = !this->harmonic &&
+                               !this->firstRun &&
+                               !this->meshChanged &&
+                               timeStep == this->oldStateTimeStep &&
+                               this->nodeVelocityPotentialOld.size() == this->nodeVelocityPotential.size();
+    if (repeatedSolve)
+    {
+        this->nodeVelocityPotential = this->nodeVelocityPotentialOld;
+        this->nodeVelocityPotentialVelocity = this->nodeVelocityPotentialVelocityOld;
+        this->nodeVelocityPotentialAcceleration = this->nodeVelocityPotentialAccelerationOld;
+    }
+    else
+    {
+        this->nodeVelocityPotentialOld = this->nodeVelocityPotential;
+    }
 
     this->generateNodeBook(R_PROBLEM_ACOUSTICS);
     this->generateElementVectors();
@@ -396,6 +414,23 @@ void RSolverAcoustic::prepare()
     }
     else if (this->firstRun)
     {
+        // Initial condition for the potential is the state the first time step
+        // starts from. Values prescribed by boundary conditions belong to the
+        // end of the step and must not get here.
+        RRVector elementInitialPotential;
+        RBVector initialPotentialSetValues;
+
+        this->generateVariableVector(R_VARIABLE_POTENTIAL,
+                                     elementInitialPotential,
+                                     initialPotentialSetValues,
+                                     false,
+                                     true,
+                                     false);
+        this->pModel->convertElementToNodeVector(elementInitialPotential,
+                                                 initialPotentialSetValues,
+                                                 this->nodeVelocityPotentialOld,
+                                                 true);
+
         // Initial condition for the first time derivative of the potential -
         // this is what puts a non-zero initial pressure into the domain.
         RRVector elementVelocityPotentialVelocity;
@@ -411,6 +446,14 @@ void RSolverAcoustic::prepare()
                                                  velocityPotentialVelocitySetValues,
                                                  this->nodeVelocityPotentialVelocity,
                                                  true);
+    }
+
+    if (!this->harmonic && !repeatedSolve)
+    {
+        // Stored only now, so that it includes the initial condition.
+        this->nodeVelocityPotentialVelocityOld = this->nodeVelocityPotentialVelocity;
+        this->nodeVelocityPotentialAccelerationOld = this->nodeVelocityPotentialAcceleration;
+        this->oldStateTimeStep = timeStep;
     }
 
     uint nEnabled = this->nodeBook.getNEnabled();

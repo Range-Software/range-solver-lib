@@ -18,6 +18,12 @@ class RSolverHeat : public RSolverGeneric
         RRVector elementDensity;
         //! Node temperature.
         RRVector nodeTemperature;
+        //! Node temperature at the end of the previous time step.
+        RRVector nodeTemperaturePrevious;
+        //! Time step for which the previous temperature was stored.
+        uint temperaturePreviousTimeStep;
+        //! Node temperature found by the previous solve, convergence is measured against it.
+        RRVector nodeTemperatureIterate;
         //! Element heat vector.
         RRVector elementHeat;
         //! Element heat rate per unit area - surface elements only.

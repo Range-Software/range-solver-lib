@@ -35,6 +35,20 @@
   entity carries a default environment temperature, which on the first run could overwrite,
   for example, the fixed temperature of the edges of a face. Boundary conditions now take
   precedence over initial and environment values at nodes
+- **RSolverFluidParticle**, **RSolverFluidHeat**, **RSolverHeat** and **RSolverAcoustic** solved
+  several times in one time step, in an iterated task group, advanced the solution by a whole time
+  step each time. Every solve now starts from the end of the previous time step, the first three
+  using new `restorePreviousTimeStep()` of **RSolverGeneric**
+- **RSolverAcoustic** ignored the initial velocity potential in a transient analysis
+- **RSolverFluidParticle** removed particles wherever the computed velocity was not exactly
+  divergence free, so that concentration stopped advancing down the stream. The divergence sink
+  and SUPG are replaced by discrete upwinding with lumped mass: concentration stays between its
+  initial and prescribed values, and time steps too long for the chosen time marching are solved
+  more implicitly. Upwinding is first order accurate, so sharp fronts are smeared over several
+  elements, less on a finer mesh
+- Added tests of repeated solves, uniform concentration and a travelling front to
+  **tst_solver_fluid_particle**, and of transient repeated and coupled solves to
+  **tst_solver_heat_coupling**, **tst_solver_acoustic** and **tst_solver_stress**
 
 ---
 

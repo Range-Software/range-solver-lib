@@ -1065,6 +1065,34 @@ void RSolverGeneric::recoverVariable(RVariableType variableType,
     R_ERROR_ASSERT(variableValues.size() == expectedSize);
 }
 
+void RSolverGeneric::restorePreviousTimeStep(RRVector &nodeValues, RRVector &nodeValuesOld, uint &oldTimeStep) const
+{
+    const RTimeSolver &rTimeSolver = this->pModel->getTimeSolver();
+    if (!rTimeSolver.getEnabled())
+    {
+        return;
+    }
+
+    // Nodes of a new mesh do not match the stored ones, recovered values are the best known state.
+    if (oldTimeStep != rTimeSolver.getCurrentTimeStep() ||
+        nodeValuesOld.size() != nodeValues.size() ||
+        this->meshChanged)
+    {
+        nodeValuesOld = nodeValues;
+        oldTimeStep = rTimeSolver.getCurrentTimeStep();
+        return;
+    }
+
+    for (uint i=0;i<nodeValues.size();i++)
+    {
+        uint position = 0;
+        if (this->nodeBook.getValue(i,position))
+        {
+            nodeValues[i] = nodeValuesOld[i];
+        }
+    }
+}
+
 void RSolverGeneric::syncShared(const QString &keyName, RRVector &values)
 {
     if (this->taskIteration == 0)

@@ -576,6 +576,8 @@ private slots:
     void contradictingConstraintsAreReported();
     void dynamicBarUnderSuddenLoad_data();
     void dynamicBarUnderSuddenLoad();
+    void dynamicRepeatedSolveAdvancesOneTimeStep_data();
+    void dynamicRepeatedSolveAdvancesOneTimeStep();
     void dampedBarSettlesToStatic();
     void quasiStaticTransientIsStatic();
     void initialVelocityMovesFreeEnd();
@@ -936,6 +938,75 @@ void TestSolverStress::dynamicBarUnderSuddenLoad()
     QVERIFY2(runSuddenlyLoadedBar(2.0*halfPeriod,2*nStepsPerHalfPeriod,hhtAlpha,lumpedMass,tip,solverError),qPrintable(solverError));
     QVERIFY2(std::fabs(tip) < 0.1*staticDisplacement,
              qPrintable(QString("Tip displacement at t = 4L/c is %1 m, expected 0 m").arg(tip)));
+}
+
+//! A task can be solved several times in one time step, as a part of an iterated
+//! task group. The result must be the same as with one solve per time step.
+void TestSolverStress::dynamicRepeatedSolveAdvancesOneTimeStep_data()
+{
+    QTest::addColumn<double>("hhtAlpha");
+
+    QTest::newRow("Newmark") << 0.0;
+    QTest::newRow("HHT") << -0.1;
+}
+
+void TestSolverStress::dynamicRepeatedSolveAdvancesOneTimeStep()
+{
+    QFETCH(double,hhtAlpha);
+
+    const std::vector<RVariableType> variableTypes = { R_VARIABLE_DISPLACEMENT,
+                                                       R_VARIABLE_STRUCTURAL_VELOCITY,
+                                                       R_VARIABLE_STRUCTURAL_ACCELERATION };
+    const double halfPeriod = 2.0 * barLength / barWaveSpeed();
+
+    std::vector<std::vector<double>> results;
+    for (uint nSolves : { 1, 3 })
+    {
+        RModel model = buildBar(1000.0);
+        RProblemTaskItem group;
+        for (uint i=0;i<nSolves;i++)
+        {
+            group.addChild(RProblemTaskItem(R_PROBLEM_STRESS));
+        }
+        model.setProblemTaskTree(group);
+        setTransient(model,20,0.4*halfPeriod/20.0);
+
+        RStressSetup &stressSetup = model.getProblemSetup().getStressSetup();
+        stressSetup.setTransientType(R_STRESS_TRANSIENT_DYNAMIC);
+        stressSetup.setHhtAlpha(hhtAlpha);
+
+        QString solverError;
+        QVERIFY2(runSolver(model,solverError),qPrintable(solverError));
+
+        std::vector<double> values;
+        for (RVariableType variableType : variableTypes)
+        {
+            for (uint i=0;i<model.getNNodes();i++)
+            {
+                values.push_back(nodeValue(model,variableType,0,i));
+            }
+        }
+        results.push_back(values);
+    }
+
+    uint nn = uint(results[0].size() / variableTypes.size());
+    for (uint v=0;v<variableTypes.size();v++)
+    {
+        double scale = 0.0;
+        for (uint i=0;i<nn;i++)
+        {
+            scale = std::max(scale,std::fabs(results[0][v*nn+i]));
+        }
+        QVERIFY(scale > 0.0);
+        for (uint i=0;i<nn;i++)
+        {
+            double one = results[0][v*nn+i];
+            double three = results[1][v*nn+i];
+            QVERIFY2(std::fabs(one - three) <= 1.0e-6 * scale,
+                     qPrintable(QString("%1, node %2: %3 with one solve per time step, %4 with three")
+                                .arg(RVariable::getName(variableTypes[v])).arg(i).arg(one).arg(three)));
+        }
+    }
 }
 
 //! Strong Rayleigh mass damping removes the vibration, so the suddenly loaded

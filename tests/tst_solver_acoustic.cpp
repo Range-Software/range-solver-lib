@@ -114,6 +114,10 @@ private slots:
     void harmonicPlaneWaveInAnechoicDuct();
     void harmonicRigidDuctResonance();
     void transientKeepsNewmarkState();
+    void transientRepeatedSolveAdvancesOneTimeStep_data();
+    void transientRepeatedSolveAdvancesOneTimeStep();
+    void transientStartsFromInitialPotential_data();
+    void transientStartsFromInitialPotential();
 };
 
 //! A duct driven at one end and anechoically terminated at the other carries a
@@ -282,6 +286,176 @@ void TestSolverAcoustic::transientKeepsNewmarkState()
     }
     QVERIFY2(pMax < 100.0 * density * soundSpeed * 0.01,
              qPrintable(QString("Transient solution diverged, max |p| = %1").arg(pMax)));
+}
+
+//! A task can be solved several times in one time step, as a part of an iterated
+//! task group. The result must be the same as with one solve per time step.
+void TestSolverAcoustic::transientRepeatedSolveAdvancesOneTimeStep_data()
+{
+    QTest::addColumn<double>("velocityAmplitude");
+    QTest::addColumn<double>("initialPotentialVelocity");
+
+    QTest::newRow("velocity source") << 0.01 << 0.0;
+    QTest::newRow("initial pressure") << 0.0 << 3.4;
+}
+
+void TestSolverAcoustic::transientRepeatedSolveAdvancesOneTimeStep()
+{
+    QFETCH(double,velocityAmplitude);
+    QFETCH(double,initialPotentialVelocity);
+
+    const std::vector<RVariableType> variableTypes = { R_VARIABLE_POTENTIAL,
+                                                       R_VARIABLE_POTENTIAL_VELOCITY,
+                                                       R_VARIABLE_POTENTIAL_ACCELERATION,
+                                                       R_VARIABLE_ACOUSTIC_PRESSURE };
+    const uint nTimeSteps = 100;
+    const double dt = 1.0e-5; // [s]
+
+    std::vector<std::vector<RRVector>> results;
+    for (uint nSolves : { 1, 3 })
+    {
+        RModel model = buildDuct(velocityAmplitude,1.0);
+        model.getProblemSetup().getAcousticSetup().setAnalysisType(R_ACOUSTIC_ANALYSIS_TRANSIENT);
+
+        RInitialCondition velocityIc(R_INITIAL_CONDITION_VELOCITY_POTENTIAL_VELOCITY);
+        velocityIc.getComponent(velocityIc.findComponentPosition(R_VARIABLE_POTENTIAL_VELOCITY)).add(0.0,initialPotentialVelocity);
+        model.getLine(0).addInitialCondition(velocityIc);
+
+        RProblemTaskItem group;
+        for (uint i=0;i<nSolves;i++)
+        {
+            group.addChild(RProblemTaskItem(R_PROBLEM_ACOUSTICS));
+        }
+        model.setProblemTaskTree(group);
+
+        RTimeSolver &timeSolver = model.getTimeSolver();
+        timeSolver.setEnabled(true);
+        timeSolver.setTimes(RTimeSolver::findTimesVector(nTimeSteps,0.0,dt));
+        timeSolver.setInputNTimeSteps(nTimeSteps);
+        timeSolver.setInputStartTime(0.0);
+        timeSolver.setInputTimeStepSize(dt);
+        timeSolver.setOutputFrequency(0);
+
+        RSolver solver(model,QString(),QString());
+        solver.run();
+
+        std::vector<RRVector> values;
+        for (RVariableType variableType : variableTypes)
+        {
+            RRVector nodeValues(nElements+1,0.0);
+            for (uint i=0;i<=nElements;i++)
+            {
+                nodeValues[i] = nodeValue(model,variableType,i);
+            }
+            values.push_back(nodeValues);
+        }
+        results.push_back(values);
+    }
+
+    // Sanity - the wave has travelled a third of the duct. The source has not
+    // reached the far end yet, the initial pressure has not left the middle.
+    const double wavePressure = density * soundSpeed * 0.01;
+    if (velocityAmplitude > 0.0)
+    {
+        QVERIFY(std::fabs(results[0][3][nElements/10]) > 0.5 * wavePressure);
+        QVERIFY(std::fabs(results[0][3][nElements]) < 0.01 * wavePressure);
+    }
+    else
+    {
+        QVERIFY(std::fabs(results[0][3][nElements/2]) > 0.5 * wavePressure);
+    }
+
+    for (uint v=0;v<variableTypes.size();v++)
+    {
+        double scale = 0.0;
+        for (uint i=0;i<=nElements;i++)
+        {
+            scale = std::max(scale,std::fabs(results[0][v][i]));
+        }
+        for (uint i=0;i<=nElements;i++)
+        {
+            QVERIFY2(std::fabs(results[0][v][i] - results[1][v][i]) <= 1.0e-6 * scale,
+                     qPrintable(QString("%1, node %2: %3 with one solve per time step, %4 with three")
+                                .arg(RVariable::getName(variableTypes[v])).arg(i)
+                                .arg(results[0][v][i]).arg(results[1][v][i])));
+        }
+    }
+}
+
+//! A uniform initial velocity potential in a closed duct is a state of rest and
+//! has to stay as it is. With the potential of the far end held at zero, a front
+//! runs from there into the duct and leaves the part ahead of it untouched.
+void TestSolverAcoustic::transientStartsFromInitialPotential_data()
+{
+    QTest::addColumn<bool>("prescribedEnd");
+    QTest::addColumn<uint>("nSolves");
+
+    QTest::newRow("closed duct") << false << 1u;
+    QTest::newRow("closed duct, repeated solve") << false << 3u;
+    QTest::newRow("prescribed end") << true << 1u;
+}
+
+void TestSolverAcoustic::transientStartsFromInitialPotential()
+{
+    QFETCH(bool,prescribedEnd);
+    QFETCH(uint,nSolves);
+
+    const double initialPotential = 2.0; // [m^2/s]
+    const uint nTimeSteps = 100;
+    const double dt = 1.0e-5; // [s]
+
+    RModel model = buildDuct(0.0,0.0);
+    model.getProblemSetup().getAcousticSetup().setAnalysisType(R_ACOUSTIC_ANALYSIS_TRANSIENT);
+
+    RInitialCondition potentialIc(R_INITIAL_CONDITION_VELOCITY_POTENTIAL);
+    potentialIc.getComponent(potentialIc.findComponentPosition(R_VARIABLE_POTENTIAL)).add(0.0,initialPotential);
+    model.getLine(0).addInitialCondition(potentialIc);
+
+    if (prescribedEnd)
+    {
+        RBoundaryCondition potentialBc(R_BOUNDARY_CONDITION_VELOCITY_POTENTIAL);
+        potentialBc.getComponent(potentialBc.findComponentPosition(R_VARIABLE_POTENTIAL)).add(0.0,0.0);
+        model.getPoint(1).addBoundaryCondition(potentialBc);
+    }
+
+    RProblemTaskItem group;
+    for (uint i=0;i<nSolves;i++)
+    {
+        group.addChild(RProblemTaskItem(R_PROBLEM_ACOUSTICS));
+    }
+    model.setProblemTaskTree(group);
+
+    RTimeSolver &timeSolver = model.getTimeSolver();
+    timeSolver.setEnabled(true);
+    timeSolver.setTimes(RTimeSolver::findTimesVector(nTimeSteps,0.0,dt));
+    timeSolver.setInputNTimeSteps(nTimeSteps);
+    timeSolver.setInputStartTime(0.0);
+    timeSolver.setInputTimeStepSize(dt);
+    timeSolver.setOutputFrequency(0);
+
+    RSolver solver(model,QString(),QString());
+    solver.run();
+
+    // The front has travelled about a third of the duct, the first half is ahead of it.
+    const uint lastNode = prescribedEnd ? nElements/2 : nElements;
+    const double frontPressure = density * soundSpeed * initialPotential / ductLength;
+    for (uint i=0;i<=lastNode;i++)
+    {
+        double phi = nodeValue(model,R_VARIABLE_POTENTIAL,i);
+        double p = nodeValue(model,R_VARIABLE_ACOUSTIC_PRESSURE,i);
+        QVERIFY2(std::fabs(phi - initialPotential) < 1.0e-4 * initialPotential,
+                 qPrintable(QString("Node %1: potential = %2, expected %3").arg(i).arg(phi).arg(initialPotential)));
+        QVERIFY2(std::fabs(p) < 1.0e-2 * frontPressure,
+                 qPrintable(QString("Node %1: pressure = %2 Pa, expected 0 Pa").arg(i).arg(p)));
+    }
+    if (prescribedEnd)
+    {
+        QCOMPARE(nodeValue(model,R_VARIABLE_POTENTIAL,nElements),0.0);
+        // Behind the front the potential has dropped to the prescribed value.
+        double phi = nodeValue(model,R_VARIABLE_POTENTIAL,nElements*17/20);
+        QVERIFY2(std::fabs(phi) < 0.2 * initialPotential,
+                 qPrintable(QString("Potential behind the front = %1, expected 0").arg(phi)));
+    }
 }
 
 QTEST_APPLESS_MAIN(TestSolverAcoustic)

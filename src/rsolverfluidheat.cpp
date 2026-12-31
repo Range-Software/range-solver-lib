@@ -68,6 +68,7 @@ const QString RSolverFluidHeat::wallFluidTemperatureKey("fluid-wall-fluid-temper
 
 RSolverFluidHeat::RSolverFluidHeat(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
+    , temperaturePreviousTimeStep(RConstants::eod)
     , streamVelocity(1.0)
     , cvgT(0.0)
     , wallCoupled(false)
@@ -627,6 +628,8 @@ void RSolverFluidHeat::prepare()
     this->generateNodeBook(R_PROBLEM_FLUID_HEAT);
 
     this->generateNodeVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,this->nodeTemperature,this->firstRun,this->firstRun);
+    this->nodeTemperatureIterate = this->nodeTemperature;
+    this->restorePreviousTimeStep(this->nodeTemperature,this->nodeTemperaturePrevious,this->temperaturePreviousTimeStep);
     this->generateMaterialVecor(RMaterialProperty::ThermalConductivity,this->elementConduction);
     this->generateMaterialVecor(RMaterialProperty::HeatCapacity,this->elementCapacity);
     this->generateMaterialVecor(RMaterialProperty::Density,this->elementDensity);
@@ -785,7 +788,7 @@ void RSolverFluidHeat::solve()
         if (this->nodeBook.getValue(i,position))
         {
             double t = std::max(this->x[position],0.0);
-            double dt = t - this->nodeTemperature[i];
+            double dt = t - this->nodeTemperatureIterate[i];
             dtNorm += dt*dt;
             tNorm += t*t;
             this->nodeTemperature[i] = t;

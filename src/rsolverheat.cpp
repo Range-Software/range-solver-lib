@@ -12,6 +12,7 @@ const QString RSolverHeat::solidNodeTemperatureKey("solid-node-temperature");
 
 RSolverHeat::RSolverHeat(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
+    , temperaturePreviousTimeStep(RConstants::eod)
     , wallCoupled(false)
     , cvgT(0.0)
 {
@@ -265,6 +266,8 @@ void RSolverHeat::prepare()
 //    this->pModel->convertNodeToElementVector(this->nodeTemperature,this->elementTemperature);
 
     this->generateNodeVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,this->nodeTemperature,this->firstRun,this->firstRun);
+    this->nodeTemperatureIterate = this->nodeTemperature;
+    this->restorePreviousTimeStep(this->nodeTemperature,this->nodeTemperaturePrevious,this->temperaturePreviousTimeStep);
     // The Heat boundary condition prescribes the total heat input for the whole
     // entity - it is spread over the entity measure to give the source density
     // the assembly below integrates.
@@ -692,7 +695,7 @@ void RSolverHeat::solve()
         uint position;
         if (this->nodeBook.getValue(i,position))
         {
-            double dt = this->x[position] - this->nodeTemperature[i];
+            double dt = this->x[position] - this->nodeTemperatureIterate[i];
             dtNorm += dt*dt;
             tNorm += this->x[position]*this->x[position];
             this->nodeTemperature[i] = this->x[position];

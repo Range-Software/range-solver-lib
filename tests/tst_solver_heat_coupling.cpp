@@ -238,6 +238,18 @@ double exactInterfaceTemperature(double velocity)
     return (solidConductance * hotTemperature + fluidConductance * coldTemperature) / (solidConductance + fluidConductance);
 }
 
+void setTransient(RModel &model, uint nTimeSteps, double timeStepSize)
+{
+    RTimeSolver &timeSolver = model.getTimeSolver();
+    timeSolver.setEnabled(true);
+    timeSolver.setTimeMarchApproximation(R_TIME_MARCH_BACKWARD);
+    timeSolver.setTimes(RTimeSolver::findTimesVector(nTimeSteps,0.0,timeStepSize));
+    timeSolver.setInputNTimeSteps(nTimeSteps);
+    timeSolver.setInputStartTime(0.0);
+    timeSolver.setInputTimeStepSize(timeStepSize);
+    timeSolver.setOutputFrequency(0);
+}
+
 bool runSolver(RModel &model, QString &errorMessage)
 {
     try
@@ -265,6 +277,9 @@ private slots:
     void fluidHeatSource();
     void conductingFluid();
     void advectingFluid();
+    void transientRepeatedSolveAdvancesOneTimeStep_data();
+    void transientRepeatedSolveAdvancesOneTimeStep();
+    void transientCouplingDoesNotDependOnIterations();
 };
 
 void TestSolverHeatCoupling::fluidHeatSource()
@@ -373,6 +388,97 @@ void TestSolverHeatCoupling::advectingFluid()
     double computed = nodeTemperature(model,nodeId(nSolidSlices,0,0));
     QVERIFY2(std::fabs(computed - expected) < 1.0e-2,
              qPrintable(QString("interface %1 K, expected %2 K").arg(computed).arg(expected)));
+}
+
+void TestSolverHeatCoupling::transientRepeatedSolveAdvancesOneTimeStep_data()
+{
+    QTest::addColumn<int>("problemType");
+    QTest::addColumn<uint>("nodeID");
+    QTest::newRow("fluid heat") << int(R_PROBLEM_FLUID_HEAT) << nodeId(nSlices-4,0,0);
+    QTest::newRow("heat") << int(R_PROBLEM_HEAT) << nodeId(4,0,0);
+}
+
+void TestSolverHeatCoupling::transientRepeatedSolveAdvancesOneTimeStep()
+{
+    // A task can be solved several times in one time step, as a part of an
+    // iterated task group. The result must be the same as with one solve per
+    // time step.
+    QFETCH(int,problemType);
+    QFETCH(uint,nodeID);
+
+    std::vector<RRVector> temperature;
+    for (uint nSolves : { 1, 3 })
+    {
+        RModel model = buildSlabs(false,false);
+        setVelocity(model,0.0);
+        RProblemTaskItem group;
+        for (uint i=0;i<nSolves;i++)
+        {
+            group.addChild(RProblemTaskItem(RProblemType(problemType)));
+        }
+        model.setProblemTaskTree(group);
+        setTransient(model,5,100.0);
+
+        QString errorMessage;
+        QVERIFY2(runSolver(model,errorMessage),errorMessage.toUtf8().constData());
+
+        RRVector values(model.getNNodes(),0.0);
+        for (uint i=0;i<model.getNNodes();i++)
+        {
+            values[i] = nodeTemperature(model,i);
+        }
+        temperature.push_back(values);
+    }
+
+    // Sanity - heat has reached the node, but the slab is far from steady state.
+    double change = std::fabs(temperature[0][nodeID] - RVariable::getInitValue(R_VARIABLE_TEMPERATURE));
+    QVERIFY2(change > 1.0e-2,qPrintable(QString("temperature changed only by %1 K").arg(change)));
+
+    for (uint i=0;i<temperature[0].size();i++)
+    {
+        QVERIFY2(std::fabs(temperature[0][i] - temperature[1][i]) < 1.0e-6,
+                 qPrintable(QString("node %1: %2 K with one solve per time step, %3 K with three")
+                            .arg(i).arg(temperature[0][i]).arg(temperature[1][i])));
+    }
+}
+
+void TestSolverHeatCoupling::transientCouplingDoesNotDependOnIterations()
+{
+    // Solid and fluid iterated to a common wall temperature in every time step.
+    // Once it has converged, more iterations must not carry the heat any further.
+    // Both solvers write the same temperature variable, so neither of them may
+    // put back values of nodes which belong to the other one.
+    std::vector<RRVector> temperature;
+    for (uint nIterations : { 15, 30 })
+    {
+        RModel model = buildSlabs(true,false);
+        setVelocity(model,0.0);
+        setCoupledTasks(model,nIterations);
+        setTransient(model,5,1000.0);
+
+        QString errorMessage;
+        QVERIFY2(runSolver(model,errorMessage),errorMessage.toUtf8().constData());
+
+        RRVector values(model.getNNodes(),0.0);
+        for (uint i=0;i<model.getNNodes();i++)
+        {
+            values[i] = nodeTemperature(model,i);
+        }
+        temperature.push_back(values);
+    }
+
+    // The solid has not reached its steady state yet.
+    double middle = temperature[0][nodeId(nSolidSlices/2,0,0)];
+    double steady = 0.5*(hotTemperature + exactInterfaceTemperature(0.0));
+    QVERIFY2(middle > RVariable::getInitValue(R_VARIABLE_TEMPERATURE) + 1.0 && middle < steady - 1.0,
+             qPrintable(QString("middle of the solid %1 K, steady state %2 K").arg(middle).arg(steady)));
+
+    for (uint i=0;i<temperature[0].size();i++)
+    {
+        QVERIFY2(std::fabs(temperature[0][i] - temperature[1][i]) < 1.0e-3,
+                 qPrintable(QString("node %1: %2 K after 15 iterations per time step, %3 K after 30")
+                            .arg(i).arg(temperature[0][i]).arg(temperature[1][i])));
+    }
 }
 
 QTEST_APPLESS_MAIN(TestSolverHeatCoupling)

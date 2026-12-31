@@ -50,6 +50,12 @@ class RSolverAcoustic : public RSolverGeneric
         RRVector nodeVelocityPotentialVelocity;
         //! Node velocity potential - second time derivative.
         RRVector nodeVelocityPotentialAcceleration;
+        //! First time derivative of node velocity potential at the beginning of the current time step.
+        RRVector nodeVelocityPotentialVelocityOld;
+        //! Second time derivative of node velocity potential at the beginning of the current time step.
+        RRVector nodeVelocityPotentialAccelerationOld;
+        //! Time step whose beginning is held in the *Old vectors.
+        uint oldStateTimeStep;
 
         //! Node acoustic pressure (amplitude in harmonic mode).
         RRVector nodeAcousticPressure;
