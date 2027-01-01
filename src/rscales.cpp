@@ -85,6 +85,7 @@ double RScales::findScaleFactor(RVariableType variableType) const
         case R_VARIABLE_DISPLACEMENT_Z:
             return this->metre;
         case R_VARIABLE_DYNAMIC_VISCOSITY:
+        case R_VARIABLE_TURBULENT_VISCOSITY:
             return this->kilogram/(this->metre*this->second);
         case R_VARIABLE_ELECTRIC_ENERGY:
             return this->kilogram*std::pow(this->metre,2)/std::pow(this->second,2);
@@ -129,6 +130,7 @@ double RScales::findScaleFactor(RVariableType variableType) const
         case R_VARIABLE_HEAT_FLUX_Y:
         case R_VARIABLE_HEAT_FLUX_Z:
             return this->kilogram/std::pow(this->second,3);
+        case R_VARIABLE_HEAT_RADIATION:
         case R_VARIABLE_HEAT_RATE_AREA:
             return this->kilogram/std::pow(this->second,3);
         case R_VARIABLE_HEAT_RATE_VOLUME:
@@ -166,14 +168,17 @@ double RScales::findScaleFactor(RVariableType variableType) const
             return std::pow(this->second*this->ampere,2);
         case R_VARIABLE_POISSON_RATIO:
         case R_VARIABLE_RELATIVE_SATURATION:
+        case R_VARIABLE_Y_PLUS:
             return 1.0;
         // Velocity potential carries units of m^2/s.
         case R_VARIABLE_POTENTIAL:
         case R_VARIABLE_POTENTIAL_IMAGINARY:
             return std::pow(this->metre,2)/this->second;
         case R_VARIABLE_POTENTIAL_VELOCITY:
+        case R_VARIABLE_TURBULENT_KINETIC_ENERGY:
             return std::pow(this->metre,2)/std::pow(this->second,2);
         case R_VARIABLE_POTENTIAL_ACCELERATION:
+        case R_VARIABLE_TURBULENT_DISSIPATION_RATE:
             return std::pow(this->metre,2)/std::pow(this->second,3);
         // Rayleigh damping C = alpha*M + beta*K.
         case R_VARIABLE_RAYLEIGH_MASS_DAMPING:

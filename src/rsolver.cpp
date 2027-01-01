@@ -121,7 +121,7 @@ void RSolver::run()
         }
         // The time solver setup is left untouched so that switching back to a
         // transient analysis does not lose it.
-        this->runSingle();
+        this->runSteadyState();
     }
     else if (timeSolver.getEnabled() && RProblem::getTimeSolverEnabled(this->pModel->getProblemTaskTree().getProblemTypeMask()))
     {
@@ -154,7 +154,21 @@ void RSolver::run()
         timeSolver.setCurrentTimeStep(0);
         timeSolver.setComputedTime(0.0);
         timeSolver.setTimes(RTimeSolver::findTimesVector(1, 0.0, 0.0));
-        this->runSingle();
+        this->runSteadyState();
+    }
+}
+
+void RSolver::runSteadyState()
+{
+    this->runSingle();
+
+    if (RApplicationState::getInstance().getStateType() == R_APPLICATION_STATE_STOP)
+    {
+        return;
+    }
+    for (auto iter=this->solversExecutionCount.constBegin();iter!=this->solversExecutionCount.constEnd();++iter)
+    {
+        this->solvers[iter.key()]->finishSteadyState(iter.value());
     }
 }
 
@@ -196,6 +210,14 @@ bool RSolver::runProblemTask(const RProblemTaskItem &problemTaskItem, uint taskI
             if (RApplicationState::getInstance().getStateType() == R_APPLICATION_STATE_STOP)
             {
                 break;
+            }
+        }
+        for (uint i=0;i<problemTaskItem.getNChildren();i++)
+        {
+            const RProblemType problemType = problemTaskItem.getChild(i).getProblemType();
+            if (problemType != R_PROBLEM_NONE && this->solversExecutionCount.contains(problemType))
+            {
+                this->solvers[problemType]->finishTask();
             }
         }
     }

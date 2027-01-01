@@ -21,6 +21,29 @@
 - **RSolverHeat** spreads the load of surface convection with shape functions instead of
   equal shares. The result is the same for first order elements
 
+#### Turbulent flow
+
+- **RSolverFluid** new zero-equation turbulence model (Chen and Xu), selected by
+  `RFluidSetup::setTurbulenceModel()`. Elements at walls take the viscosity which gives the wall
+  shear stress of Spalding's law of the wall. Turbulent viscosity is stored on elements and
+  `y+` on wall nodes
+- **RSolverFluid** new k-epsilon turbulence model, computed by new class **RKEpsilonModel**.
+  Turbulent kinetic energy and its dissipation rate are stored on nodes, recovered on restart
+  and included in the convergence test and in the convergence file
+- **RSolverFluid** logs inflow and outflow when a task group is finished and warns when they
+  differ by more than 5 %. New `RSolverGeneric::finishTask()` is called at that time
+- **RSolverFluid** warns when flow is computed as laminar and its Reynolds number, found from local
+  velocity and distance to the nearest wall, is above 2300
+- **RTurbulentMixing** new class adds mixing by eddies to **RSolverFluidHeat** and
+  **RSolverFluidParticle**, with turbulent Prandtl number 0.85 and turbulent Schmidt number 0.7.
+  Nodes of walls with prescribed temperature or concentration are solved as the fluid next to the
+  wall, and the flux enters them through the resistance of Kader's law of the wall. Results contain
+  values of the wall itself, also where it is heated by a heat condition or radiation. Turbulence
+  models do not change heat and contaminants of laminar flow
+- **RWallDistance** new class finds distance to the nearest of many triangles
+- Added unit tests `tst_solver_fluid_turbulence`, `tst_solver_fluid_k_epsilon` and
+  `tst_turbulent_mixing`
+
 #### Model records
 
 - Records of time steps have 8 digits in their file names. When a solution is restarted,
@@ -30,6 +53,56 @@
 
 ### Bug fixes
 
+- **RSolverHeat** natural convection agrees with the exact solution of a cooled column:
+  - gravity is scaled with the model. Heat transfer coefficient was correct only for models with the largest
+    dimension of 1 m. It was 56 % of the correct one at 10 cm, and too large above 1 m
+  - temperature of the wall is found from nodes. On surfaces without thickness, such as faces of volumes,
+    it stayed at its initial value
+  - a task group repeats the solve until temperature stops changing. It always ended after the first one
+  - heat transfer coefficient in results is the one which was solved with
+  - a steady-state analysis warns when it was solved only once and the coefficient at the computed temperature
+    differs by more than 1 %, see new `RSolverGeneric::finishSteadyState()`
+- **RSolverHeat** heat flux on cooled surfaces without thickness is found from the computed temperature of the
+  surface, for all kinds of convection. Initial temperature was used
+- Added unit test `tst_solver_convection`
+- **RSolverRadiativeHeat** agrees with textbook cases, several errors were corrected:
+  - radiation is found from the last computed temperature. It stayed at the temperature from the start of
+    the analysis, so it did not change when a wall became hotter. Temperature computed by
+    **RSolverFluidHeat** is used as well
+  - all elements of a patch get heat of the patch per area. It was divided by their number
+  - the system is solved for radiosity by GMRES. It was solved for heat by conjugate gradients, although
+    its matrix is not symmetric, and emissivity 0 had no solution
+  - convergence value of the task group is respected
+- **RHemiCube** view factors contain surfaces which reach behind the plane of the patch, such as walls at
+  corners of a box, and a near surface always hides a far one. Rays go through centers of pixels.
+  View factors are also computed several times faster
+- **RSolverHeat** and **RSolverFluidHeat** include the change of radiation with temperature, see new
+  `RSolverGeneric::findRadiationCoefficient()`. Radiation was a fixed heat, so a steady-state analysis
+  diverged when a surface was cooled only by radiation
+- View factor files written by older versions are computed again
+- Added unit test `tst_solver_radiation`
+- **RMatrixSolver** compares the residual with the right hand side. It was compared with
+  `||A||*||x|| + ||b||`, which can be larger by many orders, so iterations could end with an
+  error of several percent. Iterations also end when the residual is as small as rounding
+  errors allow
+- **RSolverFluidHeat** heat conditions and radiative heat on surfaces enter the fluid as a flux through
+  the surface. They were taken as a source in the volume around it, so most of the heat was lost, and
+  the result depended on the mesh. Heated nodes are not damped in a transient analysis
+- **RSolverFluidHeat** finds the Peclet number from thermal diffusivity. Conductivity was used
+  instead, which removed almost all SUPG stabilization in gases, so temperature could grow without
+  limits. A stabilization term which multiplied the sum of absolute temperatures was removed.
+  In a transient analysis nodes hotter or colder than all of their neighbors are damped, and so are
+  temperature differences on free boundaries with backflow. Element matrices of elements with more
+  integration points are summed over all of them
+- **RSolverGeneric** `findBoundaryFaces()` was moved here from **RSolverFluidParticle**
+- **RMatrixSolver** GMRES allocates its vectors when they are needed first, instead of all in
+  advance. The number of inner iterations is reduced when they would take more than a quarter of
+  the physical memory, see new `findNInnerIterations()`, but not below 10
+- **RMatrixSolver** warns when it stops with an error above its convergence value
+- **RMatrixSolver** conjugate gradients do not end when the residual stays the same for one
+  iteration, and do not limit their dot products by a fixed number, which slowed them down when
+  values of the matrix were small. New `RIterationInfo::hasStagnated()` is separated from
+  `hasConverged()` and ends only GMRES
 - Prescribed temperatures, electric and velocity potentials and particle concentrations were
   replaced on nodes an entity with the condition shares with an entity without it. Every
   entity carries a default environment temperature, which on the first run could overwrite,
@@ -39,6 +112,15 @@
   several times in one time step, in an iterated task group, advanced the solution by a whole time
   step each time. Every solve now starts from the end of the previous time step, the first three
   using new `restorePreviousTimeStep()` of **RSolverGeneric**
+- **RSolverFluid** in a transient analysis limits the SUPG stabilization parameter by the time
+  step. It outgrew the inertia in nearly still fluid, where turbulent flow grew without limits.
+  Inertia in the residual is integrated the same way as in the matrix, and acceleration of the
+  previous time step does not enter the first iteration of the next one, so iterations of
+  a time step converge
+- **RSolverFluid** SUPG stabilization had the pressure gradient with the opposite sign than the
+  convection. It added numerical diffusion which slowed down recirculating flow, and a part of
+  the flow rate was missing at outflows. Results of all flow computations change, most in
+  recirculating turbulent flow on coarse meshes
 - **RSolverAcoustic** ignored the initial velocity potential in a transient analysis
 - **RSolverFluidParticle** removed particles wherever the computed velocity was not exactly
   divergence free, so that concentration stopped advancing down the stream. The divergence sink
@@ -49,6 +131,7 @@
 - Added tests of repeated solves, uniform concentration and a travelling front to
   **tst_solver_fluid_particle**, and of transient repeated and coupled solves to
   **tst_solver_heat_coupling**, **tst_solver_acoustic** and **tst_solver_stress**
+- Added unit test `tst_solver_fluid_heat`
 
 ---
 

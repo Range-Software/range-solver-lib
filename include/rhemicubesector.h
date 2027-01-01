@@ -1,6 +1,7 @@
 #ifndef RHEMICUBESECTOR_H
 #define RHEMICUBESECTOR_H
 
+#include <array>
 #include <vector>
 
 #include <rml_model.h>
@@ -30,10 +31,11 @@ class RHemiCubeSector
 
     protected:
 
-        //! Limit polygon.
-        std::vector<RR3Vector> limitPolygon;
-        //! Cached bounding box of limitPolygon (computed once after construction).
-        RLimitBox limitBox;
+        //! Vector which needs no allocation, rays are traced with it.
+        typedef std::array<double,3> Vector;
+
+        //! Normals of planes which go through the eye and the sides of the sector, they point inside.
+        std::vector<Vector> sideNormals;
         //! Resolution.
         uint resolution;
         //! Eye position.
@@ -84,8 +86,18 @@ class RHemiCubeSector
 
     private:
 
-        //! Test if triangle is visible in sector.
-        bool testVisibility(const RTriangle &triangle) const;
+        //! Return false if a triangle given by positions of its nodes relative to the eye is surely
+        //! outside of the sector.
+        bool testVisibility(const Vector &a, const Vector &b, const Vector &c) const;
+
+        //! Return position relative to the eye.
+        Vector findEyeVector(const RR3Vector &position) const;
+
+        //! Return dot product.
+        static double dot(const Vector &a, const Vector &b);
+
+        //! Return cross product.
+        static Vector cross(const Vector &a, const Vector &b);
 
         //! Generate pixel set.
         void generate(uint resolution,
@@ -95,11 +107,8 @@ class RHemiCubeSector
                       double size,
                       RHemiCubeSectorType type);
 
-        //! Return limit polygon.
-        std::vector<RR3Vector> findLimitPolygon() const;
-
-        //! Find limit polygons min and max ranges.
-        RLimitBox findLimitBox() const;
+        //! Return normals of planes at the sides of the sector.
+        std::vector<Vector> findSideNormals() const;
 
 };
 

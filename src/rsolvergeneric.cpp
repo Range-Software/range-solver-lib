@@ -3,6 +3,7 @@
 #include <rml_file_utils.h>
 
 #include "rsolvergeneric.h"
+#include "rsolverradiativeheat.h"
 
 
 const double RSolverGeneric::sigma = 5.670367e-8; // Stefan-Boltzman constant [W/(m*m*K*K*K*K)]
@@ -210,6 +211,16 @@ void RSolverGeneric::run(bool firstExecution, uint taskIteration, double taskCvg
 bool RSolverGeneric::supportsSecondOrder() const
 {
     return false;
+}
+
+void RSolverGeneric::finishTask()
+{
+
+}
+
+void RSolverGeneric::finishSteadyState(uint)
+{
+
 }
 
 void RSolverGeneric::beginFirstOrderElements()
@@ -793,6 +804,60 @@ void RSolverGeneric::generateMaterialVecor(RMaterialProperty::Type materialPrope
             unsigned int elementID = pElementGroup->get(j);
             double temperature = this->elementTemperature[elementID];
             materialPropertyValues[elementID] = materialProperty.get(temperature);
+        }
+    }
+}
+
+void RSolverGeneric::findRadiationCoefficient(const RRVector &nodeTemperature,
+                                              RRVector &coefficient,
+                                              RRVector &radiationTemperature) const
+{
+    const uint ne = this->pModel->getNElements();
+
+    coefficient.resize(ne);
+    coefficient.fill(0.0);
+    radiationTemperature.resize(ne);
+    radiationTemperature.fill(0.0);
+
+    if (!(this->pModel->getProblemTaskTree().getProblemTypeMask() & R_PROBLEM_RADIATIVE_HEAT))
+    {
+        return;
+    }
+
+    RRVector elementEmissivity;
+    this->generateMaterialVecor(RMaterialProperty::Emissivity,elementEmissivity);
+
+    std::vector<RPatchInput> patchInput;
+    this->pModel->generatePatchInputVector(patchInput);
+
+    // Radiation has not been found yet if there is no temperature, its heat is zero.
+    const bool hasTemperature = this->pSharedData->hasData(RSolverRadiativeHeat::surfaceTemperatureKey,ne);
+    if (hasTemperature)
+    {
+        radiationTemperature = this->pSharedData->findData(RSolverRadiativeHeat::surfaceTemperatureKey);
+    }
+
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        if (!patchInput[i].getEmitter() && !patchInput[i].getReceiver())
+        {
+            continue;
+        }
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const uint elementID = rSurface.get(j);
+            if (!hasTemperature)
+            {
+                const RElement &rElement = this->pModel->getElement(elementID);
+                for (uint k=0;k<rElement.size();k++)
+                {
+                    radiationTemperature[elementID] += nodeTemperature[rElement.getNodeId(k)] / double(rElement.size());
+                }
+            }
+            // Derivative of emission e * s * T^4
+            coefficient[elementID] = 4.0 * elementEmissivity[elementID] * RSolverGeneric::sigma
+                                   * std::pow(radiationTemperature[elementID],3);
         }
     }
 }
@@ -1383,4 +1448,61 @@ void RSolverGeneric::printStats(RVariableType variableType) const
     RLogger::indent();
     stat.print();
     RLogger::unindent();
+}
+
+void RSolverGeneric::findBoundaryFaces()
+{
+    this->boundaryFaces.resize(this->pModel->getNElements());
+    this->boundaryFaces.fill(false);
+    this->volumeFaces.resize(this->pModel->getNElements());
+    this->volumeFaces.fill(false);
+    this->boundaryFaceVolumes.resize(this->pModel->getNElements());
+    this->boundaryFaceVolumes.fill(RConstants::eod);
+
+    // Node -> computable volume elements.
+    std::vector<std::vector<uint>> nodeToVolumeElements(this->pModel->getNNodes());
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (!R_ELEMENT_TYPE_IS_VOLUME(rElement.getType()) || !this->computableElements[i])
+        {
+            continue;
+        }
+        for (uint j=0;j<rElement.size();j++)
+        {
+            nodeToVolumeElements[rElement.getNodeId(j)].push_back(i);
+        }
+    }
+
+    // A face of exactly one volume element lies on the boundary - faces between two volumes are skipped.
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (!R_ELEMENT_TYPE_IS_SURFACE(rElement.getType()) || rElement.size() == 0)
+        {
+            continue;
+        }
+        uint nVolumeElements = 0;
+        uint lastVolumeElementID = RConstants::eod;
+        for (uint volumeElementID : nodeToVolumeElements[rElement.getNodeId(0)])
+        {
+            const RElement &rVolumeElement = this->pModel->getElement(volumeElementID);
+            bool hasAllNodes = true;
+            for (uint j=1;j<rElement.size() && hasAllNodes;j++)
+            {
+                hasAllNodes = rVolumeElement.hasNodeId(rElement.getNodeId(j));
+            }
+            if (hasAllNodes)
+            {
+                nVolumeElements++;
+                lastVolumeElementID = volumeElementID;
+            }
+        }
+        this->boundaryFaces[i] = (nVolumeElements == 1);
+        this->volumeFaces[i] = (nVolumeElements > 0);
+        if (this->boundaryFaces[i])
+        {
+            this->boundaryFaceVolumes[i] = lastVolumeElementID;
+        }
+    }
 }

@@ -28,6 +28,9 @@ qt_add_library(range-solver-lib
         src/rsolvershareddata.cpp
         src/rsolverstress.cpp
         src/rsolverwave.cpp
+        src/rwalldistance.cpp
+        src/rkepsilonmodel.cpp
+        src/rturbulentmixing.cpp
 
         include/rconvection.h
         include/reigenvaluesolver.h
@@ -56,6 +59,9 @@ qt_add_library(range-solver-lib
         include/rsolvershareddata.h
         include/rsolverstress.h
         include/rsolverwave.h
+        include/rwalldistance.h
+        include/rkepsilonmodel.h
+        include/rturbulentmixing.h
 )
 
 # Include directories

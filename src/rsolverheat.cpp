@@ -14,6 +14,7 @@ RSolverHeat::RSolverHeat(RModel *pModel, const QString &modelFileName, const QSt
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
     , temperaturePreviousTimeStep(RConstants::eod)
     , wallCoupled(false)
+    , naturalConvection(false)
     , cvgT(0.0)
 {
     this->problemType = R_PROBLEM_HEAT;
@@ -25,9 +26,10 @@ RSolverHeat::~RSolverHeat()
 
 bool RSolverHeat::hasConverged() const
 {
-    // Without walls driven by the fluid heat solver there is nothing to iterate
-    // on - one solve is the answer.
-    if (!this->wallCoupled)
+    // Without walls driven by the fluid heat solver and natural convection, which
+    // depends on the temperature, there is nothing to iterate on - one solve is
+    // the answer.
+    if (!this->wallCoupled && !this->naturalConvection)
     {
         return true;
     }
@@ -42,6 +44,28 @@ bool RSolverHeat::hasConverged() const
         return false;
     }
     return (this->cvgT < this->taskCvgValue);
+}
+
+void RSolverHeat::finishSteadyState(uint nExecutions)
+{
+    if (nExecutions != 1)
+    {
+        return;
+    }
+    for (const NaturalConvectionChange &change : this->naturalConvectionChanges)
+    {
+        // The temperature before the solve can be the right one already, such as after a restart.
+        if (change.difference <= 0.01 * change.newHtc)
+        {
+            continue;
+        }
+        RLogger::warning("Natural convection on entity \'%s\' was solved only once, with heat transfer coefficient %g W/(m^2*K) found from the temperature before the solve. "
+                         "At the computed temperature the coefficient is %g W/(m^2*K). "
+                         "Put the heat transfer task into a task group with more iterations.\n",
+                         change.entityName.toUtf8().constData(),
+                         change.usedHtc,
+                         change.newHtc);
+    }
 }
 
 void RSolverHeat::storeSharedData()
@@ -206,6 +230,17 @@ bool RSolverHeat::findFluidWall(uint elementId, double &htc, double &htt) const
     return true;
 }
 
+double RSolverHeat::findMeanTemperature(uint elementId, const RRVector &temperature) const
+{
+    const RElement &element = this->pModel->getElement(elementId);
+    double sum = 0.0;
+    for (uint i=0;i<element.size();i++)
+    {
+        sum += temperature[element.getNodeId(i)];
+    }
+    return sum / double(element.size());
+}
+
 double RSolverHeat::findTemperatureScale() const
 {
     return 1.0;
@@ -260,6 +295,7 @@ void RSolverHeat::prepare()
 
     // Set again while the surfaces are prepared below.
     this->wallCoupled = false;
+    this->naturalConvection = false;
 
     this->generateNodeBook(R_PROBLEM_HEAT);
 
@@ -267,6 +303,7 @@ void RSolverHeat::prepare()
 
     this->generateNodeVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,this->nodeTemperature,this->firstRun,this->firstRun);
     this->nodeTemperatureIterate = this->nodeTemperature;
+    this->findRadiationCoefficient(this->nodeTemperature,this->elementRadiationCoefficient,this->elementRadiationTemperature);
     this->restorePreviousTimeStep(this->nodeTemperature,this->nodeTemperaturePrevious,this->temperaturePreviousTimeStep);
     // The Heat boundary condition prescribes the total heat input for the whole
     // entity - it is spread over the entity measure to give the source density
@@ -472,6 +509,13 @@ void RSolverHeat::prepare()
 
         this->getSimpleConvection(surface,surfaceHtc,surfaceHtt);
         this->reportForcedConvection(surface);
+        if (surface.hasBoundaryCondition(R_BOUNDARY_CONDITION_CONVECTION_NATURAL))
+        {
+            for (uint j=0;j<surface.size() && !this->naturalConvection;j++)
+            {
+                this->naturalConvection = this->computableElements[surface.get(j)];
+            }
+        }
 
         std::atomic<bool> abort{false};
         #pragma omp parallel for default(shared)
@@ -499,7 +543,8 @@ void RSolverHeat::prepare()
                 double htc = surfaceHtc;
                 double htt = surfaceHtt;
                 this->getForcedConvection(surface,elementID,htc,htt);
-                this->getNaturalConvection(surface,elementID,htc,htt);
+                // Temperature from which the solve starts. Results contain the same coefficient.
+                this->getNaturalConvection(surface,elementID,this->nodeTemperatureIterate,htc,htt);
 
                 Me.fill(0.0);
                 Ke.fill(0.0);
@@ -549,6 +594,24 @@ void RSolverHeat::prepare()
                         fe[m] += htc * htt * N[m] * detJ * shapeFunc.getW();
                     }
                 }
+
+                // Radiation was found at a different temperature than is being solved. Both are means over nodes
+                // of the element, so nothing is added once the temperature does not change.
+                const double radiationCoefficient = this->elementRadiationCoefficient[elementID];
+                double area = 0.0;
+                if (radiationCoefficient > 0.0 && element.findArea(this->pModel->getNodes(),area))
+                {
+                    const double nodeCoefficient = radiationCoefficient * area / double(element.size());
+                    for (uint m=0;m<element.size();m++)
+                    {
+                        for (uint n=0;n<element.size();n++)
+                        {
+                            Ke[m][n] += nodeCoefficient / double(element.size());
+                        }
+                        fe[m] += nodeCoefficient * this->elementRadiationTemperature[elementID];
+                    }
+                }
+
                 this->assemblyMatrix(elementID,Me,Ke,fe,Ap[uint(omp_get_thread_num())],bp[uint(omp_get_thread_num())]);
             }
             catch (const RError &rError)
@@ -722,6 +785,8 @@ void RSolverHeat::process()
     this->elementHeatTransferCoefficient.resize(this->pModel->getNElements());
     this->elementHeatTransferCoefficient.fill(0.0);
 
+    this->naturalConvectionChanges.clear();
+
     // Process line elements.
     for (uint i=0;i<this->pModel->getNLines();i++)
     {
@@ -798,6 +863,9 @@ void RSolverHeat::process()
 
         this->getSimpleConvection(surface,surfaceHtc,surfaceHtt);
 
+        NaturalConvectionChange change = {surface.getName(),0.0,0.0,0.0};
+        double naturalArea = 0.0;
+
         for (uint j=0;j<surface.size();j++)
         {
             uint elementID = surface.get(j);
@@ -814,7 +882,21 @@ void RSolverHeat::process()
             double htc = surfaceHtc;
             double htt = surfaceHtt;
             this->getForcedConvection(surface,elementID,htc,htt);
-            this->getNaturalConvection(surface,elementID,htc,htt);
+            if (this->getNaturalConvection(surface,elementID,this->nodeTemperatureIterate,htc,htt))
+            {
+                // Coefficient which belongs to the temperature just computed.
+                double newHtc = 0.0;
+                double newHtt = 0.0;
+                double area = 0.0;
+                if (this->getNaturalConvection(surface,elementID,this->nodeTemperature,newHtc,newHtt) &&
+                    element.findArea(this->pModel->getNodes(),area))
+                {
+                    change.usedHtc += htc * area;
+                    change.newHtc += newHtc * area;
+                    change.difference += std::fabs(newHtc - htc) * area;
+                    naturalArea += area;
+                }
+            }
 
             this->elementHeatTransferCoefficient[elementID] = htc;
 
@@ -868,7 +950,7 @@ void RSolverHeat::process()
                 RR3Vector normal;
                 if (element.findNormal(this->pModel->getNodes(),normal[0],normal[1],normal[2]))
                 {
-                    double Qhe = htc * (htt - this->elementTemperature[elementID]);
+                    double Qhe = htc * (htt - this->findMeanTemperature(elementID,this->nodeTemperature));
                     Qx += normal[0] * Qhe;
                     Qy += normal[1] * Qhe;
                     Qz += normal[2] * Qhe;
@@ -879,6 +961,15 @@ void RSolverHeat::process()
             this->elementHeatFlux[elementID][0] = Qx;
             this->elementHeatFlux[elementID][1] = Qy;
             this->elementHeatFlux[elementID][2] = Qz;
+        }
+
+        if (naturalArea > 0.0)
+        {
+            const double unit = naturalArea * this->scales.findScaleFactor(R_VARIABLE_HEAT_TRANSFER_COEFFICIENT);
+            change.usedHtc /= unit;
+            change.newHtc /= unit;
+            change.difference /= unit;
+            this->naturalConvectionChanges.push_back(change);
         }
     }
 
@@ -1008,9 +1099,11 @@ void RSolverHeat::statistics()
     this->printStats(R_VARIABLE_HEAT_TRANSFER_COEFFICIENT);
     this->processMonitoringPoints();
 
-    if (this->wallCoupled)
+    if (this->wallCoupled || this->naturalConvection)
     {
-        RLogger::info("Walls driven by the fluid heat solver - convergence-T: %-13g\n",this->cvgT);
+        RLogger::info("%s - convergence-T: %-13g\n",
+                      this->wallCoupled ? "Walls driven by the fluid heat solver" : "Natural convection",
+                      this->cvgT);
         if (this->taskCvgValue > 0.0)
         {
             RLogger::info("Convergence target: %-13g%s\n",
@@ -1330,7 +1423,7 @@ bool RSolverHeat::getForcedConvection(const RElementGroup &elementGroup, uint el
     return true;
 }
 
-bool RSolverHeat::getNaturalConvection(const RElementGroup &elementGroup, uint elementId, double &htc, double &htt)
+bool RSolverHeat::getNaturalConvection(const RElementGroup &elementGroup, uint elementId, const RRVector &temperature, double &htc, double &htt)
 {
     if (!elementGroup.hasBoundaryCondition(R_BOUNDARY_CONDITION_CONVECTION_NATURAL))
     {
@@ -1426,7 +1519,9 @@ bool RSolverHeat::getNaturalConvection(const RElementGroup &elementGroup, uint e
     convection.setType(R_CONVECTION_NATURAL_EXTERNAL_HORIZONTAL_PLATES);
     convection.setMaterial("Custom material",mu,ro,k,c,b);
     convection.setDiameter(d);
-    convection.setSurfTemp(this->elementTemperature[elementId]);
+    // Gravity is not a part of the condition, so it was not scaled with the model.
+    convection.setGravity(9.81 * this->scales.findScaleFactor(R_VARIABLE_G_ACCELERATION));
+    convection.setSurfTemp(this->findMeanTemperature(elementId,temperature));
     convection.setFluidTemp(htt);
 
     htc = convection.calculateHtc();

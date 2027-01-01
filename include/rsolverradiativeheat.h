@@ -11,20 +11,29 @@ class RSolverRadiativeHeat : public RSolverGeneric
 
     protected:
 
-        //! Element temperature.
-        RRVector elementTemperature;
-        //! Element heat vector.
+        //! Temperature of surface elements from which radiation is found.
+        RRVector surfaceTemperature;
+        //! Heat absorbed by elements without the emitted one, per area.
         RRVector elementRadiativeHeat;
-        //! Patch heat vector.
+        //! Heat absorbed by patches without the emitted one, per area.
         RRVector patchHeat;
         //! View-factor matrix.
         RViewFactorMatrix viewFactorMatrix;
-        //! Patch heat norm.
-        double patchHeatNorm;
-        //! Old patch heat norm.
-        double oldPatchHeatNorm;
+        //! Patch emissivity.
+        RRVector patchEmissivity;
+        //! Radiation which patches would emit if they were black.
+        RRVector patchEmission;
+        //! Radiation which surroundings of patches emit.
+        RRVector patchAmbientEmission;
+        //! Emission subtracted from radiosity in the matrix system.
+        double referenceEmission;
+        //! Relative size of the last change of patch heat, or negative if there is nothing to compare with.
+        double cvgQ;
 
     public:
+
+        //! Shared data key of the temperature of surface elements from which radiation was found.
+        static const QString surfaceTemperatureKey;
 
         //! Constructor.
         explicit RSolverRadiativeHeat(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData);
@@ -48,6 +57,13 @@ class RSolverRadiativeHeat : public RSolverGeneric
 
         //! Recover previously computed results.
         void recover() override;
+
+        //! Store shared data.
+        void storeSharedData() override;
+
+        //! Find temperature of surface elements. It is the last computed one, if there is any, and prescribed
+        //! temperature.
+        void findSurfaceTemperature();
 
         //! Prepare view-factors.
         void prepareViewFactors();

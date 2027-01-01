@@ -71,6 +71,11 @@ class RIterationInfo
         //! Return true if iterations have converged.
         bool hasConverged() const;
 
+        //! Return true if the error did not change since the previous iteration.
+        //! It means the end only for restarted methods. Residual of conjugate gradients
+        //! can stay the same for several iterations and still converge.
+        bool hasStagnated() const;
+
         //! Return true if iterations have diverged (error or trend is not finite).
         bool hasDiverged() const;
 

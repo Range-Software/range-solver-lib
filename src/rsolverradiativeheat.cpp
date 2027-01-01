@@ -1,11 +1,15 @@
+#include <cmath>
+
 #include "rsolverradiativeheat.h"
 #include "rmatrixsolver.h"
 #include "rhemicube.h"
 
+const QString RSolverRadiativeHeat::surfaceTemperatureKey("radiation-surface-temperature");
+
 RSolverRadiativeHeat::RSolverRadiativeHeat(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
-    , patchHeatNorm(0.0)
-    , oldPatchHeatNorm(0.0)
+    , referenceEmission(0.0)
+    , cvgQ(-1.0)
 {
     this->problemType = R_PROBLEM_RADIATIVE_HEAT;
 }
@@ -17,15 +21,14 @@ RSolverRadiativeHeat::~RSolverRadiativeHeat()
 
 bool RSolverRadiativeHeat::hasConverged() const
 {
-    if (this->oldPatchHeatNorm < RConstants::eps)
+    if (this->cvgQ < 0.0)
     {
-        return (this->patchHeatNorm < RConstants::eps);
+        return false;
     }
-    double convergenceRate = std::abs(1.0 - this->patchHeatNorm/this->oldPatchHeatNorm);
 
-    RLogger::info("Convergence rate = %g\n",convergenceRate);
+    RLogger::info("Convergence rate = %g\n",this->cvgQ);
 
-    return (convergenceRate < RConstants::eps);
+    return (this->cvgQ < (this->taskCvgValue > 0.0 ? this->taskCvgValue : RConstants::eps));
 }
 
 double RSolverRadiativeHeat::findTemperatureScale() const
@@ -54,6 +57,50 @@ void RSolverRadiativeHeat::recover()
         {
             this->elementRadiativeHeat = rVariable.getValues();
         }
+    }
+}
+
+void RSolverRadiativeHeat::storeSharedData()
+{
+    this->RSolverGeneric::storeSharedData();
+
+    this->pSharedData->addData(RSolverRadiativeHeat::surfaceTemperatureKey,this->surfaceTemperature);
+}
+
+void RSolverRadiativeHeat::findSurfaceTemperature()
+{
+    RBVector setValues;
+    this->generateVariableVector(R_VARIABLE_TEMPERATURE,this->surfaceTemperature,setValues,true,this->firstRun,this->firstRun);
+
+    const uint temperaturePosition = this->pModel->findVariable(R_VARIABLE_TEMPERATURE);
+    if (temperaturePosition == RConstants::eod)
+    {
+        return;
+    }
+    const RVariable &rTemperature = this->pModel->getVariable(temperaturePosition);
+    if (rTemperature.getApplyType() != R_VARIABLE_APPLY_NODE || rTemperature.getNValues() != this->pModel->getNNodes())
+    {
+        return;
+    }
+
+    // Heat solvers have stored temperature on nodes. Prescribed temperature can be different in this time step.
+    RBVector prescribedValues;
+    RRVector prescribedTemperature;
+    this->generateVariableVector(R_VARIABLE_TEMPERATURE,prescribedTemperature,prescribedValues,true,false,false);
+
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (prescribedValues[i] || !R_ELEMENT_TYPE_IS_SURFACE(rElement.getType()))
+        {
+            continue;
+        }
+        double temperature = 0.0;
+        for (uint j=0;j<rElement.size();j++)
+        {
+            temperature += rTemperature.getValue(0,rElement.getNodeId(j));
+        }
+        this->surfaceTemperature[i] = temperature / double(rElement.size());
     }
 }
 
@@ -96,6 +143,7 @@ void RSolverRadiativeHeat::prepareViewFactors()
 
         if (!this->checkViewFactorHeader(viewFactorMatrixHeader))
         {
+            RLogger::info("View-factors in the file do not belong to this model or come from an older version, they are computed again.\n");
             reculateViewFactors = true;
         }
         else
@@ -121,6 +169,7 @@ void RSolverRadiativeHeat::prepareViewFactors()
     if (reculateViewFactors)
     {
         // Generate patch surface
+        this->viewFactorMatrix.getHeader().setVersion(RViewFactorMatrix::version);
         this->pModel->generatePatchInputVector(this->viewFactorMatrix.getHeader().getPatchInput());
         this->pModel->generatePatchSurface(this->viewFactorMatrix.getHeader().getPatchInput(),
                                            this->viewFactorMatrix.getPatchBook());
@@ -137,101 +186,98 @@ void RSolverRadiativeHeat::prepareViewFactors()
 
 void RSolverRadiativeHeat::prepare()
 {
-    RBVector temperatureExplicitFlags;
+    RBVector ambientSetValues;
     RRVector elementAmbientTemperature;
     RRVector elementEmissivity;
 
     this->generateNodeBook(R_PROBLEM_HEAT);
-    this->generateVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureExplicitFlags,true,this->firstRun,this->firstRun);
-    this->generateVariableVector(R_VARIABLE_TEMPERATURE,elementAmbientTemperature,temperatureExplicitFlags,false,false,true);
+    this->findSurfaceTemperature();
+    this->generateVariableVector(R_VARIABLE_TEMPERATURE,elementAmbientTemperature,ambientSetValues,false,false,true);
 
     // Initialize view-factor matrix.
     this->prepareViewFactors();
+
+    // Emissivity can depend on temperature. Temperature shared with other solvers is not changed.
+    const RRVector sharedTemperature(this->elementTemperature);
+    this->elementTemperature = this->surfaceTemperature;
     this->generateMaterialVecor(RMaterialProperty::Emissivity,elementEmissivity);
+    this->elementTemperature = sharedTemperature;
 
     const RPatchBook &rPatchBook = this->viewFactorMatrix.getPatchBook();
+    const uint nPatches = rPatchBook.getNPatches();
 
     // Initialize radiation heat.
     this->elementRadiativeHeat.resize(this->pModel->getNElements(),0.0);
-    this->patchHeat.resize(rPatchBook.getNPatches(),0.0);
+    this->elementRadiativeHeat.fill(0.0);
 
-    // Resize computatioal arrays.
-    this->b.resize(rPatchBook.getNPatches());
-    this->x.resize(rPatchBook.getNPatches());
+    this->patchEmissivity.resize(nPatches);
+    this->patchEmission.resize(nPatches);
+    this->patchAmbientEmission.resize(nPatches);
 
+    // Patch values are means over its area. Radiation depends on the fourth power of temperature, so it is
+    // the emission what is averaged.
+    double totalArea = 0.0;
+    this->referenceEmission = 0.0;
+    for (uint i=0;i<nPatches;i++)
+    {
+        const RUVector &rElementIDs = rPatchBook.getPatch(i).getElementIDs();
+        double area = 0.0;
+        double emissivity = 0.0;
+        double emission = 0.0;
+        double ambientEmission = 0.0;
+        for (uint j=0;j<rElementIDs.size();j++)
+        {
+            const uint elementID = rElementIDs[j];
+            double elementArea = 0.0;
+            if (!this->pModel->getElement(elementID).findArea(this->pModel->getNodes(),elementArea))
+            {
+                continue;
+            }
+            area += elementArea;
+            emissivity += elementArea * elementEmissivity[elementID];
+            emission += elementArea * RSolverGeneric::sigma * std::pow(this->surfaceTemperature[elementID],4);
+            ambientEmission += elementArea * RSolverGeneric::sigma * std::pow(elementAmbientTemperature[elementID],4);
+        }
+        totalArea += area;
+        this->referenceEmission += emission;
+        this->patchEmissivity[i] = (area > 0.0) ? emissivity / area : 0.0;
+        this->patchEmission[i] = (area > 0.0) ? emission / area : 0.0;
+        this->patchAmbientEmission[i] = (area > 0.0) ? ambientEmission / area : 0.0;
+    }
+    this->referenceEmission = (totalArea > 0.0) ? this->referenceEmission / totalArea : 0.0;
+
+    // The system is solved for radiosity J, which is radiation leaving the patch:
+    //
+    //   J_i - (1 - e_i) * sum_j(F_ij * J_j) = e_i * s * T_i^4 + (1 - e_i) * (1 - sum_j(F_ij)) * s * Ta_i^4
+    //
+    // where part of the view which is not taken by patches belongs to the surroundings with temperature Ta.
+    // Unlike the system for heat it can be solved for any emissivity. Mean emission is subtracted from all
+    // values, so that small heat is not a difference of large numbers.
     this->A.clear();
+    this->A.setNRows(nPatches);
+    this->b.resize(nPatches);
+    this->x.resize(nPatches);
     this->b.fill(0.0);
     this->x.fill(0.0);
 
-    RRVector patchEmissivity(rPatchBook.getNPatches(),0.0);
-    RRVector patchTemperature(rPatchBook.getNPatches(),0.0);
-    RRVector patchAmbientTemperature(rPatchBook.getNPatches(),0.0);
-
-    // Find patch emissivity and temperature.
-    for (uint i=0;i<this->pModel->getNSurfaces();i++)
-    {
-        const RSurface &rSurface = this->pModel->getSurface(i);
-        for (uint j=0;j<rSurface.size();j++)
-        {
-            uint elementID = rSurface.get(j);
-            uint patchID = rPatchBook.findPatchID(elementID);
-            if (patchID != RConstants::eod)
-            {
-                patchEmissivity[patchID] += elementEmissivity[elementID];
-                patchTemperature[patchID] += this->elementTemperature[elementID];
-                patchAmbientTemperature[patchID] += elementAmbientTemperature[elementID];
-            }
-        }
-    }
-    for (uint i=0;i<rPatchBook.getNPatches();i++)
-    {
-        uint nElements = uint(rPatchBook.getPatch(i).getElementIDs().size());
-        if (nElements > 0)
-        {
-            patchEmissivity[i] /= double(nElements);
-            patchTemperature[i] /= double(nElements);
-            patchAmbientTemperature[i] /= double(nElements);
-        }
-    }
-
-    // Prepare patch elements.
     // Rows are pre-allocated so each outer iteration only touches its own
     // row i - no synchronization is needed inside the loop.
-    uint nPatches = rPatchBook.getNPatches();
-    this->A.setNRows(nPatches);
     #pragma omp parallel for default(shared)
     for (int64_t i=0;i<int64_t(nPatches);i++)
     {
-        RRVector viewFactors(nPatches);
-        viewFactors = this->viewFactorMatrix.getRow(i).getViewFactors().getValues(nPatches);
+        const double reflectivity = 1.0 - this->patchEmissivity[i];
+        const RSparseVector<double> &rViewFactors = this->viewFactorMatrix.getRow(i).getViewFactors();
 
-        double Fsum = 0.0;
-        double bi = 0.0;
-        for (uint j=0;j<nPatches;j++)
+        double viewFactorSum = 0.0;
+        this->A.addValue(i,i,1.0);
+        for (uint j=0;j<uint(rViewFactors.size());j++)
         {
-            double dij = (i == j ? 1.0 : 0.0);
-
-            double Fij = viewFactors[j];
-            double Ej = patchEmissivity[j];
-            Fsum += Fij;
-
-            double Aij = 0.0;
-            if (Ej != 0.0)
-            {
-                Aij = dij/Ej - Fij*(1.0-Ej)/Ej;
-            }
-            double Bij = (dij-Fij)*RSolverGeneric::sigma;
-
-            bi -= Bij * std::pow(patchTemperature[j],4);
-
-            this->A.addValue(i,j,Aij);
+            viewFactorSum += rViewFactors.getValue(j);
+            this->A.addValue(i,rViewFactors.getIndex(j),-reflectivity * rViewFactors.getValue(j));
         }
 
-        // Ambient radiative heat flux
-        bi += (1.0 - Fsum) * RSolverGeneric::sigma * std::pow(patchAmbientTemperature[i],4);
-        this->b[i] += bi;
-        // Subtract resulting heat from convection-conduction equation to ensure energy balance
-//        this->b[i] -= this->patchHeat[i];
+        this->b[i] = this->patchEmissivity[i] * (this->patchEmission[i] - this->referenceEmission)
+                   + reflectivity * (1.0 - viewFactorSum) * (this->patchAmbientEmission[i] - this->referenceEmission);
     }
 }
 
@@ -240,7 +286,8 @@ void RSolverRadiativeHeat::solve()
     try
     {
         RLogger::indent();
-        RMatrixSolver matrixSolver(this->pModel->getMatrixSolverConf(RMatrixSolverConf::CG));
+        // Matrix is not symmetric - view factors of two patches differ by the ratio of their areas.
+        RMatrixSolver matrixSolver(this->pModel->getMatrixSolverConf(RMatrixSolverConf::GMRES));
         matrixSolver.solve(this->A,this->b,this->x,R_MATRIX_PRECONDITIONER_JACOBI,1);
         RLogger::unindent();
     }
@@ -250,43 +297,53 @@ void RSolverRadiativeHeat::solve()
         throw;
     }
 
-    const RPatchBook &rPatchBook = this->viewFactorMatrix.getPatchBook();
+    const uint nPatches = this->viewFactorMatrix.getPatchBook().getNPatches();
+    const RRVector oldPatchHeat(this->patchHeat);
 
-    for (uint i=0;i<rPatchBook.getNPatches();i++)
+    // Absorbed part of the incident radiation without the emitted radiation.
+    this->patchHeat.resize(nPatches);
+    for (uint i=0;i<nPatches;i++)
     {
-        this->patchHeat[i] = this->x[i];
+        const RSparseVector<double> &rViewFactors = this->viewFactorMatrix.getRow(i).getViewFactors();
+
+        double viewFactorSum = 0.0;
+        double incident = 0.0;
+        for (uint j=0;j<uint(rViewFactors.size());j++)
+        {
+            viewFactorSum += rViewFactors.getValue(j);
+            incident += rViewFactors.getValue(j) * this->x[rViewFactors.getIndex(j)];
+        }
+        incident += (1.0 - viewFactorSum) * (this->patchAmbientEmission[i] - this->referenceEmission);
+
+        this->patchHeat[i] = this->patchEmissivity[i] * (incident - (this->patchEmission[i] - this->referenceEmission));
     }
-    this->oldPatchHeatNorm = this->patchHeatNorm;
-    this->patchHeatNorm = RRVector::euclideanNorm(this->patchHeat);
+
+    this->cvgQ = -1.0;
+    if (this->taskIteration > 0 && oldPatchHeat.size() == nPatches)
+    {
+        double change = 0.0;
+        for (uint i=0;i<nPatches;i++)
+        {
+            change += std::pow(this->patchHeat[i] - oldPatchHeat[i],2);
+        }
+        // Heat between surfaces with the same temperature consists only of rounding errors.
+        const double heatNorm = std::max(RRVector::euclideanNorm(this->patchHeat),
+                                         RConstants::eps * RRVector::euclideanNorm(this->patchEmission));
+        this->cvgQ = (heatNorm > 0.0) ? std::sqrt(change) / heatNorm : 0.0;
+    }
 }
 
 void RSolverRadiativeHeat::process()
 {
     const RPatchBook &rPatchBook = this->viewFactorMatrix.getPatchBook();
 
+    // Heat is given per area, so it is the same on all elements of the patch.
     for (uint i=0;i<rPatchBook.getNPatches();i++)
     {
-        const RUVector &elementIDs = rPatchBook.getPatch(i).getElementIDs();
-
-        // Distribute heat to elements based on their size portion.
-        double patchArea = 0.0;
-        for (uint j=0;j<elementIDs.size();j++)
+        const RUVector &rElementIDs = rPatchBook.getPatch(i).getElementIDs();
+        for (uint j=0;j<rElementIDs.size();j++)
         {
-            double elementArea;
-            if (this->pModel->getElement(elementIDs[j]).findArea(this->pModel->getNodes(),elementArea))
-            {
-                patchArea += elementArea;
-            }
-        }
-        for (uint j=0;j<elementIDs.size();j++)
-        {
-            double elementArea;
-            double ratio = 0.0;
-            if (patchArea > 0.0 && this->pModel->getElement(elementIDs[j]).findArea(this->pModel->getNodes(),elementArea))
-            {
-                ratio = elementArea / patchArea;
-            }
-            this->elementRadiativeHeat[elementIDs[j]] = this->patchHeat[i] * ratio;
+            this->elementRadiativeHeat[rElementIDs[j]] = this->patchHeat[i];
         }
     }
 }
@@ -325,6 +382,11 @@ void RSolverRadiativeHeat::statistics()
 
 bool RSolverRadiativeHeat::checkViewFactorHeader(const RViewFactorMatrixHeader &viewFactorMatrixHeader) const
 {
+    // View factors of older versions are not correct.
+    if (viewFactorMatrixHeader.getVersion() < RViewFactorMatrix::version)
+    {
+        return false;
+    }
     if (viewFactorMatrixHeader.getPatchInput().size() != this->pModel->getNSurfaces())
     {
         return false;

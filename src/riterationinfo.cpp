@@ -93,15 +93,12 @@ bool RIterationInfo::hasConverged() const
     {
         return false;
     }
-    if (this->error < this->convergenceValue)
-    {
-        return true;
-    }
-    if (std::abs(this->trend) < std::pow(RConstants::eps,2))
-    {
-        return true;
-    }
-    return false;
+    return (this->error < this->convergenceValue);
+}
+
+bool RIterationInfo::hasStagnated() const
+{
+    return (std::abs(this->trend) < std::pow(RConstants::eps,2));
 }
 
 bool RIterationInfo::hasDiverged() const

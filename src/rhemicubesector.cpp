@@ -1,11 +1,12 @@
+#include <cmath>
+
 #include "rhemicubesector.h"
 
 void RHemiCubeSector::_init(const RHemiCubeSector *pHemiCubeSector)
 {
     if (pHemiCubeSector)
     {
-        this->limitPolygon = pHemiCubeSector->limitPolygon;
-        this->limitBox = pHemiCubeSector->limitBox;
+        this->sideNormals = pHemiCubeSector->sideNormals;
         this->resolution = pHemiCubeSector->resolution;
         this->eyePosition = pHemiCubeSector->eyePosition;
         this->eyeDirection = pHemiCubeSector->eyeDirection;
@@ -26,8 +27,7 @@ RHemiCubeSector::RHemiCubeSector(const RR3Vector &eyePosition,
     uint sectorSize = resolution * resolution;
     this->pixels.resize(sectorSize);
     this->generate(resolution,iSubIndex,jSubIndex,nSubIndexes,size,type);
-    this->limitPolygon = this->findLimitPolygon();
-    this->limitBox = this->findLimitBox();
+    this->sideNormals = this->findSideNormals();
 }
 
 RHemiCubeSector::RHemiCubeSector(const RHemiCubeSector &hemiCubeSector)
@@ -62,166 +62,93 @@ RHemiCubePixel &RHemiCubeSector::getPixel(uint position)
 
 void RHemiCubeSector::rayTraceTriangle(const RTriangle &triangle, uint color)
 {
-    if (!this->testVisibility(triangle))
+    // Nodes relative to the eye.
+    const Vector a = this->findEyeVector(triangle.getNode1().toVector());
+    const Vector b = this->findEyeVector(triangle.getNode2().toVector());
+    const Vector c = this->findEyeVector(triangle.getNode3().toVector());
+
+    if (!this->testVisibility(a,b,c))
     {
         return;
     }
 
-    double shortestDistance = RSegment::findLength(RNode(this->eyePosition),triangle.getNode1());
-    shortestDistance = std::min(shortestDistance,RSegment::findLength(RNode(this->eyePosition),triangle.getNode2()));
-    shortestDistance = std::min(shortestDistance,RSegment::findLength(RNode(this->eyePosition),triangle.getNode3()));
+    // Normals of planes which go through the eye and the edges. A ray hits the triangle if it is on the
+    // same side of all three, which holds also for a triangle reaching behind the eye. Two triangles with
+    // a common edge share its plane, so there is no gap between them.
+    const Vector ab = cross(a,b);
+    const Vector bc = cross(b,c);
+    const Vector ca = cross(c,a);
 
-    RR3Vector rayDirection;
-    RR3Vector x;
-    double u;
+    // Distance of the eye from the plane of the triangle, multiplied by the length of its normal. It is
+    // negative if the triangle faces the eye.
+    const double distance = dot(a,bc);
+    if (distance >= -RConstants::eps * std::sqrt(dot(a,a) * dot(b,b) * dot(c,c)))
+    {
+        return;
+    }
 
-    bool iPrevFound = false;
+    const Vector normal = { ab[0] + bc[0] + ca[0], ab[1] + bc[1] + ca[1], ab[2] + bc[2] + ca[2] };
+
     for (uint i=0;i<this->resolution;i++)
     {
-        bool jPrevFound = false;
-        bool iCurrFound = false;
+        bool found = false;
 
         for (uint j=0;j<this->resolution;j++)
         {
-            uint pixelId = i * this->resolution + j;
-            if (this->pixels[pixelId].getColor() != RConstants::eod && this->pixels[pixelId].getDepth() < shortestDistance)
+            RHemiCubePixel &rPixel = this->pixels[i * this->resolution + j];
+            const Vector ray = this->findEyeVector(rPixel.getPosition());
+            const double d = dot(ray,normal);
+
+            if (d >= 0.0 || dot(ray,ab) > 0.0 || dot(ray,bc) > 0.0 || dot(ray,ca) > 0.0)
             {
+                if (found)
+                {
+                    // No need to continue with current row. Triangle has already ended.
+                    break;
+                }
                 continue;
             }
-            rayDirection[0] = this->pixels[pixelId].getPosition()[0] - this->eyePosition[0];
-            rayDirection[1] = this->pixels[pixelId].getPosition()[1] - this->eyePosition[1];
-            rayDirection[2] = this->pixels[pixelId].getPosition()[2] - this->eyePosition[2];
+            found = true;
 
-            bool jCurrFound = false;
-            if (triangle.findLineIntersection(this->eyePosition,rayDirection,x,u))
+            // Depth is a multiple of the distance between the eye and the pixel.
+            const double depth = distance / d;
+            if (rPixel.getColor() == RConstants::eod || depth < rPixel.getDepth())
             {
-                if (u > 0.0)
-                {
-                    iPrevFound = true;
-                    iCurrFound = true;
-                    jPrevFound = true;
-                    jCurrFound = true;
-                    if (u < this->pixels[pixelId].getDepth() || this->pixels[pixelId].getColor() == RConstants::eod)
-                    {
-                        this->pixels[pixelId].setDepth(u);
-                        this->pixels[pixelId].setColor(color);
-                    }
-                }
+                rPixel.setDepth(depth);
+                rPixel.setColor(color);
             }
-
-            if (jPrevFound && !jCurrFound)
-            {
-                // No need to continue with current row. Triangle has already ended.
-                break;
-            }
-        }
-
-        if (iPrevFound && !iCurrFound)
-        {
-            // No need to continue with current sector. Triangle has already ended.
-            break;
         }
     }
 }
 
-bool RHemiCubeSector::testVisibility(const RTriangle &triangle) const
+RHemiCubeSector::Vector RHemiCubeSector::findEyeVector(const RR3Vector &position) const
 {
-    // Check if triangle's normal is opposite to eye direction.
-    RR3Vector trianglePosition;
-    RR3Vector triangleCenter;
+    return { position[0] - this->eyePosition[0], position[1] - this->eyePosition[1], position[2] - this->eyePosition[2] };
+}
 
-    triangle.findCenter(triangleCenter);
-    RR3Vector::subtract(triangleCenter,this->eyePosition,trianglePosition);
-    trianglePosition.normalize();
+double RHemiCubeSector::dot(const Vector &a, const Vector &b)
+{
+    return a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+}
 
-    if (RR3Vector::angle(trianglePosition,this->eyeDirection) >= RConstants::pi/2.0 ||
-        RR3Vector::angle(trianglePosition,triangle.getNormal()) <= RConstants::pi/2.0)
+RHemiCubeSector::Vector RHemiCubeSector::cross(const Vector &a, const Vector &b)
+{
+    return { a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0] };
+}
+
+bool RHemiCubeSector::testVisibility(const Vector &a, const Vector &b, const Vector &c) const
+{
+    // Rays of the sector fill a pyramid with its top in the eye. The triangle can not be hit if it is whole
+    // behind one of its sides. Normals have unit length.
+    const double tolerance = -RConstants::eps * std::sqrt(dot(a,a) + dot(b,b) + dot(c,c));
+    for (const Vector &rNormal : this->sideNormals)
     {
-        return false;
-    }
-
-    // Check if at least one node is visible.
-    RR3Vector d1(triangle.getNode1().getX()-this->eyePosition[0],
-                 triangle.getNode1().getY()-this->eyePosition[1],
-                 triangle.getNode1().getZ()-this->eyePosition[2]);
-    RR3Vector d2(triangle.getNode2().getX()-this->eyePosition[0],
-                 triangle.getNode2().getY()-this->eyePosition[1],
-                 triangle.getNode2().getZ()-this->eyePosition[2]);
-    RR3Vector d3(triangle.getNode3().getX()-this->eyePosition[0],
-                 triangle.getNode3().getY()-this->eyePosition[1],
-                 triangle.getNode3().getZ()-this->eyePosition[2]);
-
-    d1.normalize();
-    d2.normalize();
-    d3.normalize();
-
-    if (RR3Vector::angle(d1,this->eyeDirection) > RConstants::pi/2.0 &&
-        RR3Vector::angle(d2,this->eyeDirection) > RConstants::pi/2.0 &&
-        RR3Vector::angle(d3,this->eyeDirection) > RConstants::pi/2.0)
-    {
-        return false;
-    }
-
-    // Project triangle to sector plane and check whether limit boxes of triangle and sector overlap.
-    RPlane plane(this->limitPolygon[0],this->limitPolygon[1],this->limitPolygon[2]);
-    double u;
-    RR3Vector x;
-    std::vector<RR3Vector> xNodes;
-    xNodes.reserve(3);
-
-    if (plane.findLineIntersection(this->eyePosition,d1,x,u))
-    {
-        if (u >= 0.0)
+        if (dot(a,rNormal) < tolerance && dot(b,rNormal) < tolerance && dot(c,rNormal) < tolerance)
         {
-            xNodes.push_back(x);
+            return false;
         }
     }
-    if (plane.findLineIntersection(this->eyePosition,d2,x,u))
-    {
-        if (u >= 0.0)
-        {
-            xNodes.push_back(x);
-        }
-    }
-    if (plane.findLineIntersection(this->eyePosition,d3,x,u))
-    {
-        if (u >= 0.0)
-        {
-            xNodes.push_back(x);
-        }
-    }
-
-    if (xNodes.size() == 0)
-    {
-        return false;
-    }
-
-    double xl = 0.0, yl = 0.0, zl = 0.0;
-    double xu = 0.0, yu = 0.0, zu = 0.0;
-
-    for (uint i=0;i<xNodes.size();i++)
-    {
-        if (i == 0)
-        {
-            xl = xu = xNodes[i][0];
-            yl = yu = xNodes[i][1];
-            zl = zu = xNodes[i][2];
-        }
-        else
-        {
-            xl = std::min(xl,xNodes[i][0]);
-            yl = std::min(yl,xNodes[i][1]);
-            zl = std::min(zl,xNodes[i][2]);
-
-            xu = std::max(xu,xNodes[i][0]);
-            yu = std::max(yu,xNodes[i][1]);
-            zu = std::max(zu,xNodes[i][2]);
-        }
-    }
-    RLimitBox triangleLimitBox(xl,xu,yl,yu,zl,zu);
-    triangleLimitBox.scale(1.0 + RConstants::eps);
-
-    return RLimitBox::areIntersecting(this->limitBox,triangleLimitBox);
+    return true;
 }
 
 void RHemiCubeSector::generate(uint resolution, uint iSubIndex, uint jSubIndex, uint nSubIndexes, double size, RHemiCubeSectorType type)
@@ -240,8 +167,9 @@ void RHemiCubeSector::generate(uint resolution, uint iSubIndex, uint jSubIndex, 
     {
         for (uint j=0;j<resolution;j++)
         {
-            si = double(i+iSubIndex*resolution) * size / double(totalResolution);
-            sj = double(j+jSubIndex*resolution) * size / double(totalResolution);
+            // Rays go through centers of pixels.
+            si = (double(i+iSubIndex*resolution) + 0.5) * size / double(totalResolution);
+            sj = (double(j+jSubIndex*resolution) + 0.5) * size / double(totalResolution);
             sk = size;
 
             if (type == R_HEMICUBE_SECTOR_FRONT_NORTH_EAST)
@@ -328,42 +256,33 @@ void RHemiCubeSector::generate(uint resolution, uint iSubIndex, uint jSubIndex, 
     }
 }
 
-std::vector<RR3Vector> RHemiCubeSector::findLimitPolygon() const
+std::vector<RHemiCubeSector::Vector> RHemiCubeSector::findSideNormals() const
 {
-    std::vector<RR3Vector> polygon;
+    const uint corners[4] = { 0,
+                              this->resolution - 1,
+                              this->resolution * this->resolution - 1,
+                              this->resolution * (this->resolution - 1) };
+    const Vector diagonal1 = this->findEyeVector(this->pixels[corners[0]].getPosition());
+    const Vector diagonal2 = this->findEyeVector(this->pixels[corners[2]].getPosition());
+    const Vector center = { diagonal1[0] + diagonal2[0], diagonal1[1] + diagonal2[1], diagonal1[2] + diagonal2[2] };
 
-    polygon.push_back(this->pixels[0].getPosition());
-    polygon.push_back(this->pixels[this->resolution-1].getPosition());
-    polygon.push_back(this->pixels[this->resolution * this->resolution - 1].getPosition());
-    polygon.push_back(this->pixels[this->resolution * (this->resolution - 1)].getPosition());
-
-    return polygon;
-}
-
-RLimitBox RHemiCubeSector::findLimitBox() const
-{
-    double xl = 0.0, yl = 0.0, zl = 0.0;
-    double xu = 0.0, yu = 0.0, zu = 0.0;
-
-    for (uint i=0;i<this->limitPolygon.size();i++)
+    std::vector<Vector> normals;
+    for (uint i=0;i<4;i++)
     {
-        if (i == 0)
+        Vector normal = cross(this->findEyeVector(this->pixels[corners[i]].getPosition()),
+                              this->findEyeVector(this->pixels[corners[(i+1)%4]].getPosition()));
+        // Sectors on opposite sides are mirrored.
+        const double length = std::copysign(std::sqrt(dot(normal,normal)),dot(normal,center));
+        if (length == 0.0)
         {
-            xl = xu = this->limitPolygon[i][0];
-            yl = yu = this->limitPolygon[i][1];
-            zl = zu = this->limitPolygon[i][2];
+            continue;
         }
-        else
+        for (double &rValue : normal)
         {
-            xl = std::min(xl,this->limitPolygon[i][0]);
-            yl = std::min(yl,this->limitPolygon[i][1]);
-            zl = std::min(zl,this->limitPolygon[i][2]);
-
-            xu = std::max(xu,this->limitPolygon[i][0]);
-            yu = std::max(yu,this->limitPolygon[i][1]);
-            zu = std::max(zu,this->limitPolygon[i][2]);
+            rValue /= length;
         }
+        normals.push_back(normal);
     }
 
-    return RLimitBox(xl,xu,yl,yu,zl,zu);
+    return normals;
 }

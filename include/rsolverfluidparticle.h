@@ -6,6 +6,7 @@
 
 #include "rmatrixmanager.h"
 #include "rsolvergeneric.h"
+#include "rturbulentmixing.h"
 
 class FluidParticleMatrixContainer;
 
@@ -41,16 +42,16 @@ class RSolverFluidParticle : public RSolverGeneric
         //! Node velocity.
         RSolverCartesianVector<RRVector> nodeVelocity;
 
-        //! Element diffusion coefficient.
+        //! Element diffusion coefficient, including mixing by eddies.
         RRVector elementDiffusion;
+
+        //! Mixing by eddies and the treatment of walls in a turbulent flow.
+        //! Nodes of such walls hold concentration of the fluid while the solver runs.
+        RTurbulentMixing turbulentMixing;
 
         //! Maximum saturation (scaled), zero if saturation is not limited.
         double maximumSaturation;
 
-        //! Surface elements on the boundary of the computed volume (a face of exactly one volume element).
-        RBVector boundaryFaces;
-        //! Surface elements which are a face of at least one computed volume element.
-        RBVector volumeFaces;
 
         //! Concentration convergence.
         double cvgC;
@@ -121,9 +122,6 @@ class RSolverFluidParticle : public RSolverGeneric
 
         //! Clear element shape derivatives.
         void clearShapeDerivatives();
-
-        //! Find surface elements on the boundary of the computed volume.
-        void findBoundaryFaces();
 
         //! Compute surface element matrix of particle flux, mass transfer and flow entering through a free boundary.
         void computeSurfaceElement(unsigned int elementID, RRMatrix &Ae, RRVector &be);

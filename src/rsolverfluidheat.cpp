@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 #include <omp.h>
 
@@ -15,17 +17,15 @@ class FluidHeatMatrixContainer
 
         bool initialized;
 
-        // Element level matricies
-        RRMatrix me;    // m
-        RRMatrix ce;    // c
-        RRMatrix ke;    // k
-        RRMatrix cte;   // c~
-        RRMatrix kte;   // k~
-        RRMatrix yte;   // y~
+        // Element level matricies integrated over the element
+        RRMatrix me;    // m (heat capacity)
+        RRMatrix ce;    // c (advection, stabilized)
+        RRMatrix ke;    // k (conduction)
 
-        // Element level vectors
-        RRVector fv;    // f
-        RRVector vdiv;
+        // Element level vectors integrated over the element
+        RRVector fv;    // f (heat source, stabilized)
+        // Derivative of shape functions along the flow
+        RRVector sv;
 
     public:
 
@@ -39,12 +39,9 @@ class FluidHeatMatrixContainer
             this->me.resize(nen,nen,0.0);
             this->ce.resize(nen,nen,0.0);
             this->ke.resize(nen,nen,0.0);
-            this->cte.resize(nen,nen,0.0);
-            this->kte.resize(nen,nen,0.0);
-            this->yte.resize(nen,nen,0.0);
 
             this->fv.resize(nen,0.0);
-            this->vdiv.resize(nen,0.0);
+            this->sv.resize(nen,0.0);
 
             this->initialized = true;
         }
@@ -54,12 +51,9 @@ class FluidHeatMatrixContainer
             this->me.fill(0.0);
             this->ce.fill(0.0);
             this->ke.fill(0.0);
-            this->cte.fill(0.0);
-            this->kte.fill(0.0);
-            this->yte.fill(0.0);
 
             this->fv.fill(0.0);
-            this->vdiv.fill(0.0);
+            this->sv.fill(0.0);
         }
 };
 
@@ -117,6 +111,34 @@ void RSolverFluidHeat::generateNodeHeatVector()
     // entity - it is spread over the entity measure to give the source density.
     this->generateHeatVector(this->elementHeat,heatSetValues);
 
+    // Heat of a face of the fluid is given per area. It enters through the face, it is not a source in the
+    // volume around it.
+    this->elementWallHeat.resize(this->pModel->getNElements());
+    this->elementWallHeat.fill(0.0);
+    RRVector radiationTemperature;
+    this->findRadiationCoefficient(this->nodeTemperature,this->elementWallSink,radiationTemperature);
+    this->heatedNodes.resize(this->pModel->getNNodes());
+    this->heatedNodes.fill(false);
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        if (!this->volumeFaces[i])
+        {
+            this->elementWallSink[i] = 0.0;
+            continue;
+        }
+        this->elementWallHeat[i] = this->elementRadiativeHeat[i] + (heatSetValues[i] ? this->elementHeat[i] : 0.0)
+                                 + this->elementWallSink[i] * radiationTemperature[i];
+        heatSetValues[i] = false;
+        if (this->elementWallHeat[i] != 0.0)
+        {
+            const RElement &rElement = this->pModel->getElement(i);
+            for (uint j=0;j<rElement.size();j++)
+            {
+                this->heatedNodes[rElement.getNodeId(j)] = true;
+            }
+        }
+    }
+
     this->nodeHeat.fill(0.0); // Heat on node is meant as an input - needs to be cleared
     this->pModel->convertElementToNodeVector(this->elementHeat,heatSetValues,this->nodeHeat,true);
 
@@ -125,7 +147,7 @@ void RSolverFluidHeat::generateNodeHeatVector()
 
     for (uint i=0;i<this->pModel->getNElements();i++)
     {
-        double q = this->elementJouleHeat[i] + this->elementRadiativeHeat[i];
+        double q = this->elementJouleHeat[i] + (this->volumeFaces[i] ? 0.0 : this->elementRadiativeHeat[i]);
 
         if (q == 0.0)
         {
@@ -433,7 +455,10 @@ void RSolverFluidHeat::computeWallHeatTransfer()
             continue;
         }
 
-        this->elementWallHtc[i] = this->elementConduction[fluidElementID] * G;
+        // In a turbulent flow it is the conductance of the layer given by the law of the wall
+        this->elementWallHtc[i] = this->turbulentMixing.isWall(i)
+                                ? this->turbulentMixing.getTotalCoefficient(i)
+                                : this->turbulentMixing.findTotalConductivity(fluidElementID,this->elementConduction[fluidElementID]) * G;
         this->elementWallHtt[i] = GT / G;
 
         if (!this->wallCoupled)
@@ -448,7 +473,8 @@ void RSolverFluidHeat::computeWallHeatTransfer()
         {
             uint nodeID = rWallElement.getNodeId(j);
             coupled = coupled && this->coupledWallNodes[nodeID];
-            wallTemperature += this->nodeTemperature[nodeID] / double(rWallElement.size());
+            wallTemperature += (this->turbulentMixing.isWallNode(nodeID) ? this->turbulentMixing.getWallValue(nodeID) : this->nodeTemperature[nodeID])
+                             / double(rWallElement.size());
             wallFlux += nodeFlux[nodeID] / double(rWallElement.size());
         }
         if (coupled)
@@ -622,31 +648,57 @@ void RSolverFluidHeat::prepare()
     {
         this->findWallElements();
     }
+    if (this->taskIteration == 0 || this->meshChanged || this->boundaryFaces.size() != this->pModel->getNElements())
+    {
+        this->findBoundaryFaces();
+    }
 
     // Rebuilt on every pass - the wall nodes leave the system once the heat
     // solver has provided a solid temperature for them.
     this->generateNodeBook(R_PROBLEM_FLUID_HEAT);
 
     this->generateNodeVariableVector(R_VARIABLE_TEMPERATURE,this->elementTemperature,temperatureSetValues,this->nodeTemperature,this->firstRun,this->firstRun);
-    this->nodeTemperatureIterate = this->nodeTemperature;
-    this->restorePreviousTimeStep(this->nodeTemperature,this->nodeTemperaturePrevious,this->temperaturePreviousTimeStep);
+
     this->generateMaterialVecor(RMaterialProperty::ThermalConductivity,this->elementConduction);
     this->generateMaterialVecor(RMaterialProperty::HeatCapacity,this->elementCapacity);
     this->generateMaterialVecor(RMaterialProperty::Density,this->elementDensity);
-
-    this->generateNodeHeatVector();
-
-    this->applyWallTemperature();
-
-    this->pModel->convertNodeToElementVector(this->nodeVelocity.x,this->elementVelocity.x);
-    this->pModel->convertNodeToElementVector(this->nodeVelocity.y,this->elementVelocity.y);
-    this->pModel->convertNodeToElementVector(this->nodeVelocity.z,this->elementVelocity.z);
 
     if (this->meshChanged)
     {
         this->clearShapeDerivatives();
         this->computeShapeDerivatives();
+        this->turbulentMixing.meshChanged();
     }
+
+    if (RTurbulentMixing::isAvailable(*this->pModel))
+    {
+        RLogger::info("Heat is carried also by eddies, turbulent Prandtl number is %g\n",RTurbulentMixing::prandtlNumber);
+    }
+    RRVector elementViscosity;
+    this->generateMaterialVecor(RMaterialProperty::DynamicViscosity,elementViscosity);
+    this->turbulentMixing.addToConductivity(*this->pModel,
+                                            this->computableElements,
+                                            elementViscosity,
+                                            this->elementCapacity,
+                                            RTurbulentMixing::prandtlNumber,
+                                            this->elementConduction);
+
+    this->generateNodeHeatVector();
+
+    this->applyWallTemperature();
+    this->turbulentMixing.releaseWalls(*this->pModel,
+                                       this->problemType,
+                                       this->computableElements,
+                                       this->shapeDerivations,
+                                       this->heatedNodes,
+                                       this->nodeBook,
+                                       this->nodeTemperature);
+
+    this->nodeTemperatureIterate = this->nodeTemperature;
+    this->restorePreviousTimeStep(this->nodeTemperature,this->nodeTemperaturePrevious,this->temperaturePreviousTimeStep);
+
+    this->findExtremeNodes();
+
     if (this->taskIteration == 0)
     {
         this->streamVelocity = RSolverFluid::computeStreamVelocity(*this->pModel,this->nodeVelocity,false);
@@ -709,6 +761,31 @@ void RSolverFluidHeat::prepare()
                     continue;
                 }
                 this->computeElement(elementID,Ae,be,matrixManager);
+            }
+            else if (R_ELEMENT_TYPE_IS_SURFACE(element.getType()))
+            {
+                if (this->boundaryFaces[elementID])
+                {
+                    this->computeSurfaceElement(elementID,Ae,be);
+                }
+                const RTimeSolver &rTimeSolver = this->pModel->getTimeSolver();
+                const double timeStepSize = rTimeSolver.getEnabled() ? rTimeSolver.getCurrentTimeStepSize() : 1.0;
+                this->turbulentMixing.addWallTerms(*this->pModel,elementID,timeStepSize,Ae,be);
+
+                // Temperature of a wall is prescribed, heat can not change it
+                double area = 0.0;
+                double wallHeat = this->elementWallHeat[elementID];
+                double wallSink = this->elementWallSink[elementID];
+                if ((wallHeat != 0.0 || wallSink != 0.0) && !this->turbulentMixing.isWall(elementID) &&
+                    element.findArea(this->pModel->getNodes(),area))
+                {
+                    this->turbulentMixing.moveSourceToFluid(elementID,wallSink,wallHeat);
+                    for (uint m=0;m<nen;m++)
+                    {
+                        Ae[m][m] += timeStepSize * wallSink * area / double(nen);
+                        be[m] += timeStepSize * wallHeat * area / double(nen);
+                    }
+                }
             }
             this->assemblyMatrix(elementID,Ae,be,Ap[omp_get_thread_num()],bp[omp_get_thread_num()]);
         }
@@ -795,6 +872,8 @@ void RSolverFluidHeat::solve()
         }
     }
 
+    this->turbulentMixing.setFluidValues(this->nodeTemperature);
+
     this->cvgT = (tNorm > 0.0) ? std::sqrt(dtNorm/tNorm) : 0.0;
 
     this->updateStopWatch.pause();
@@ -877,11 +956,15 @@ void RSolverFluidHeat::store()
     }
     RVariable &temperature =  this->pModel->getVariable(temperaturePos);
 
+    // Nodes of walls hold temperature of the fluid next to the wall
+    RRVector temperatureValues(this->nodeTemperature);
+    this->turbulentMixing.applyWallValues(*this->pModel,this->elementWallSink,this->elementWallHeat,temperatureValues);
+
     temperature.setApplyType(R_VARIABLE_APPLY_NODE);
     temperature.resize(1,this->pModel->getNNodes());
     for (uint i=0;i<this->pModel->getNNodes();i++)
     {
-        temperature.setValue(0,i,this->nodeTemperature[i]);
+        temperature.setValue(0,i,temperatureValues[i]);
     }
 
     // Heat flux
@@ -988,288 +1071,335 @@ void RSolverFluidHeat::computeElement(unsigned int elementID, RRMatrix &Ae, RRVe
     }
 }
 
-void RSolverFluidHeat::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidHeatMatrixContainer> &matrixManager)
+double RSolverFluidHeat::findStabilization(uint elementID, const RRVector &sv, double speed) const
 {
-    bool unsteady = (this->pModel->getTimeSolver().getEnabled());
+    // SUPG stabilization parameter, h / (2*|v|), where h is the element size along the flow. It decreases
+    // where conduction alone is strong enough, which is decided by the Peclet number of the element:
+    //   Pe = ro * c * |v| * h / (2*k)
+    if (speed <= 0.0)
+    {
+        return 0.0;
+    }
+    double derivatives = 0.0;
+    for (uint m=0;m<sv.getNRows();m++)
+    {
+        derivatives += std::fabs(sv[m]);
+    }
+    if (derivatives <= 0.0)
+    {
+        return 0.0;
+    }
+    // Derivatives are multiplied by speed
+    double h = 2.0 * speed / derivatives;
+    double tau = h / (2.0 * speed);
+    double k = this->elementConduction[elementID];
+    if (k > 0.0)
+    {
+        double Pe = this->elementDensity[elementID] * this->elementCapacity[elementID] * speed * h / (2.0 * k);
+        tau *= std::min(1.0,Pe/3.0);
+    }
+    return tau;
+}
 
+void RSolverFluidHeat::findExtremeNodes()
+{
+    uint nn = this->pModel->getNNodes();
+
+    this->extremeNodes.resize(nn);
+    this->extremeNodes.fill(false);
+
+    if (!this->pModel->getTimeSolver().getEnabled())
+    {
+        return;
+    }
+
+    // Only the previous time level is checked, so that the result does not depend on how many times the time
+    // step is solved.
+    std::vector<double> lowest(nn,std::numeric_limits<double>::max());
+    std::vector<double> highest(nn,std::numeric_limits<double>::lowest());
+    double minimum = std::numeric_limits<double>::max();
+    double maximum = std::numeric_limits<double>::lowest();
+
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (!R_ELEMENT_TYPE_IS_VOLUME(rElement.getType()) || !this->computableElements[i])
+        {
+            continue;
+        }
+        for (uint m=0;m<rElement.size();m++)
+        {
+            uint nodeID = rElement.getNodeId(m);
+            minimum = std::min(minimum,this->nodeTemperature[nodeID]);
+            maximum = std::max(maximum,this->nodeTemperature[nodeID]);
+            for (uint n=0;n<rElement.size();n++)
+            {
+                if (m != n)
+                {
+                    double t = this->nodeTemperature[rElement.getNodeId(n)];
+                    lowest[nodeID] = std::min(lowest[nodeID],t);
+                    highest[nodeID] = std::max(highest[nodeID],t);
+                }
+            }
+        }
+    }
+
+    // Rounding errors of a uniform temperature are not extremes.
+    const double tolerance = 1.0e-6 * (maximum - minimum);
+
+    for (uint i=0;i<nn;i++)
+    {
+        uint position = 0;
+        // Nodes of walls are heated from outside, they are extremes rightly
+        if (lowest[i] <= highest[i] && this->nodeBook.getValue(i,position) &&
+            !this->turbulentMixing.isWallNode(i) && !this->heatedNodes[i])
+        {
+            double t = this->nodeTemperature[i];
+            this->extremeNodes[i] = (t < lowest[i] - tolerance || t > highest[i] + tolerance);
+        }
+    }
+}
+
+void RSolverFluidHeat::computeSurfaceElement(unsigned int elementID, RRMatrix &Ae, RRVector &be)
+{
+    // Backflow - flow entering through a free boundary, typically at a pressure outlet, has no prescribed
+    // temperature and differences between nodes of the boundary would grow with time. They are damped by
+    //   int( ro * c * max(-v.n,0) * (T - Tm) * w )
+    // where Tm is the mean temperature of the face. Uniform temperature is not affected and neither are
+    // outflow and walls (v.n >= 0). Nodes with prescribed temperature are eliminated during assembly.
     const RElement &element = this->pModel->getElement(elementID);
     uint nen = element.size();
-    uint nInp = RElement::getNIntegrationPoints(element.getType());
-
-    double ro = this->elementDensity[elementID];
-    double c = this->elementCapacity[elementID];
-    double k = this->elementConduction[elementID];
-
-    double ca = ro*c;
 
     Ae.fill(0.0);
     be.fill(0.0);
 
-    FluidHeatMatrixContainer &matrixCotainer = matrixManager.getMatricies(element.getType());
-    matrixCotainer.clear();
+    double area = 0.0;
+    RR3Vector normal(0.0,0.0,0.0);
+    if (!element.findArea(this->pModel->getNodes(),area) ||
+        !element.findNormal(this->pModel->getNodes(),normal[0],normal[1],normal[2]))
+    {
+        return;
+    }
+    normal.normalize();
+    if (this->inwardElements[elementID])
+    {
+        normal *= -1.0;
+    }
 
-    // Element level matricies
-    RRMatrix &me = matrixCotainer.me;
-    RRMatrix &ce = matrixCotainer.ce;
-    RRMatrix &ke = matrixCotainer.ke;
-    RRMatrix &cte = matrixCotainer.cte;
-    RRMatrix &kte = matrixCotainer.kte;
-    RRMatrix &yte = matrixCotainer.yte;
+    double backflow = 0.0;
+    for (uint m=0;m<nen;m++)
+    {
+        uint nodeID = element.getNodeId(m);
+        double vn = this->nodeVelocity.x[nodeID] * normal[0]
+                  + this->nodeVelocity.y[nodeID] * normal[1]
+                  + this->nodeVelocity.z[nodeID] * normal[2];
+        backflow += std::max(-vn,0.0) / double(nen);
+    }
+    if (backflow <= 0.0)
+    {
+        return;
+    }
 
-    // Element level vectors
-    RRVector &fv = matrixCotainer.fv;
+    uint volumeElementID = this->boundaryFaceVolumes[elementID];
+    double ca = this->elementDensity[volumeElementID] * this->elementCapacity[volumeElementID];
+    double weight = ca * backflow * area / double(nen);
 
+    bool unsteady = this->pModel->getTimeSolver().getEnabled();
     double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
     double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
 
-    // Element level input -------------------------------------------
-    RR3Vector ve(this->elementVelocity.x[elementID],
-                 this->elementVelocity.y[elementID],
-                 this->elementVelocity.z[elementID]);
-    // element level velocity magnitude
-    double mvh = ve.length();
-    // element level velocity direction
-    RR3Vector s(ve);
-    s.normalize();
+    for (uint m=0;m<nen;m++)
+    {
+        for (uint n=0;n<nen;n++)
+        {
+            double value = weight * (((m == n) ? 1.0 : 0.0) - 1.0 / double(nen));
+            if (unsteady)
+            {
+                Ae[m][n] = alpha * dt * value;
+                be[m] -= (1.0 - alpha) * dt * value * this->nodeTemperature[element.getNodeId(n)];
+            }
+            else
+            {
+                Ae[m][n] = value;
+            }
+        }
+    }
+}
+
+void RSolverFluidHeat::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidHeatMatrixContainer> &matrixManager)
+{
+    const RElement &element = this->pModel->getElement(elementID);
+    uint nen = element.size();
+    uint nInp = RElement::getNIntegrationPoints(element.getType());
+
+    double ca = this->elementDensity[elementID] * this->elementCapacity[elementID];
+    double k = this->elementConduction[elementID];
+
+    FluidHeatMatrixContainer &matrixContainer = matrixManager.getMatricies(element.getType());
+    matrixContainer.clear();
+
+    RRVector &sv = matrixContainer.sv;
 
     for (uint intPoint=0;intPoint<nInp;intPoint++)
     {
         const RElementShapeFunction &shapeFunc = RElement::getShapeFunction(element.getType(),intPoint);
         const RRVector &N = shapeFunc.getN();
         const RRMatrix &B = this->shapeDerivations[elementID]->getDerivative(intPoint);
-        double detJ = this->shapeDerivations[elementID]->getJacobian(intPoint);
+        double integValue = std::fabs(this->shapeDerivations[elementID]->getJacobian(intPoint)) * shapeFunc.getW();
 
-        double integValue = detJ * shapeFunc.getW();
-
-        // velocity divergence
-        RRVector &vdiv = matrixCotainer.vdiv;
-        vdiv.fill(0.0);
-        // element length scale
-        double h = 0.0;
-
-        for (uint m=0;m<nen;m++)
+        // Velocity and heat source at integration point
+        RR3Vector v(0.0,0.0,0.0);
+        double q = 0.0;
+        for (uint n=0;n<nen;n++)
         {
-            vdiv[m] += ve[0] * B[m][0] + ve[1] * B[m][1] + ve[2] * B[m][2];
-            h += std::fabs(s[0]*B[m][0] + s[1]*B[m][1] + s[2]*B[m][2]);
+            uint nodeID = element.getNodeId(n);
+            v[0] += N[n] * this->nodeVelocity.x[nodeID];
+            v[1] += N[n] * this->nodeVelocity.y[nodeID];
+            v[2] += N[n] * this->nodeVelocity.z[nodeID];
+            q += N[n] * this->nodeHeat[nodeID];
         }
-        if (h != 0.0)
+        for (uint n=0;n<nen;n++)
         {
-            h = 2.0/h;
+            sv[n] = v[0] * B[n][0] + v[1] * B[n][1] + v[2] * B[n][2];
         }
-        // Reynolds numbers
-        double Re(k == 0.0 ? 0.0 : mvh * h / (2.0 * k));
-
-        // SUPG stabilization parameter
-        double Tsupg = 0.0;
-        if (mvh > 0.0)
-        {
-            Tsupg = h / (2.0 * mvh);
-            if (Re > 0.0 && Re <= 3.0)
-            {
-                Tsupg *= Re / 3.0;
-            }
-        }
+        double tau = this->findStabilization(elementID,sv,v.length());
 
         for (uint m=0;m<nen;m++)
         {
             for (uint n=0;n<nen;n++)
             {
-                // m matrix
-                if (unsteady)
-                {
-                    me[m][n] = ca * N[m] * N[n];
-                }
-                // c matrix
-                ce[m][n] = ca * N[m] * vdiv[n];
-                // k matrix - the weak form of -div(k*grad(T)), which enters with
-                // the same sign as the advection term c.
-                ke[m][n] = k * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
-                // k~ matrix
-                kte[m][n] = Tsupg * ca * vdiv[m] * vdiv[n];
-                // y~ matrix
-                yte[m][n] = Tsupg * vdiv[m];
+                matrixContainer.me[m][n] += integValue * ca * N[m] * N[n];
+                matrixContainer.ce[m][n] += integValue * ca * (N[m] + tau * sv[m]) * sv[n];
+                matrixContainer.ke[m][n] += integValue * k * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
             }
-            // f vector
-            fv[m] = this->nodeHeat[element.getNodeId(m)] * N[m];
-        }
-
-        // Assembly element level matrixes
-        for (uint m=0;m<nen;m++)
-        {
-            for (uint n=0;n<nen;n++)
-            {
-                if (unsteady)
-                {
-                    Ae[m][n] += me[m][n] + cte[m][n]
-                              + alpha * dt * (  ce[m][n]  + ke[m][n]
-                                             + kte[m][n] + yte[m][n] );
-                }
-                else
-                {
-                    Ae[m][n] += ce[m][n] + ke[m][n]
-                              + kte[m][n] + yte[m][n];
-                }
-            }
-            if (unsteady)
-            {
-                be[m] += dt * fv[m];
-                for (uint n=0;n<nen;n++)
-                {
-                    be[m] += (me[m][n] + cte[m][n] - (1.0 - alpha) * dt * (ce[m][n] + ke[m][n] + kte[m][n] + yte[m][n]))
-                           * this->nodeTemperature[element.getNodeId(n)];
-                }
-            }
-            else
-            {
-                be[m] = fv[m];
-            }
-        }
-        for (uint m=0;m<nen;m++)
-        {
-            for (uint n=0;n<nen;n++)
-            {
-                Ae[m][n] *= integValue;
-            }
-            be[m] *= integValue;
+            matrixContainer.fv[m] += integValue * (N[m] * this->nodeHeat[element.getNodeId(m)] + tau * sv[m] * q);
         }
     }
+
+    this->combineElementTerms(matrixContainer,Ae,be,element);
 }
 
 void RSolverFluidHeat::computeElementConstantDerivative(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidHeatMatrixContainer> &matrixManager)
 {
-    bool unsteady = (this->pModel->getTimeSolver().getEnabled());
-
     const RElement &element = this->pModel->getElement(elementID);
     uint nen = element.size();
 
-    double ro = this->elementDensity[elementID];
-    double c = this->elementCapacity[elementID];
+    double ca = this->elementDensity[elementID] * this->elementCapacity[elementID];
     double k = this->elementConduction[elementID];
 
-    double ca = ro*c;
-
-    Ae.fill(0.0);
-    be.fill(0.0);
-
-    FluidHeatMatrixContainer &matrixCotainer = matrixManager.getMatricies(element.getType());
-    matrixCotainer.clear();
-
-    // Element level matricies
-    RRMatrix &me = matrixCotainer.me;
-    RRMatrix &ce = matrixCotainer.ce;
-    RRMatrix &ke = matrixCotainer.ke;
-    RRMatrix &cte = matrixCotainer.cte;
-    RRMatrix &kte = matrixCotainer.kte;
-    RRMatrix &yte = matrixCotainer.yte;
-
-    // Element level vectors
-    RRVector &fv = matrixCotainer.fv;
-
-    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
-    double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
-
-    // Element level input -------------------------------------------
-    RR3Vector ve(this->elementVelocity.x[elementID],
-                 this->elementVelocity.y[elementID],
-                 this->elementVelocity.z[elementID]);
-    // element level velocity magnitude
-    double mvh = ve.length();
-    // element level velocity direction
-    RR3Vector s(ve);
-    s.normalize();
+    FluidHeatMatrixContainer &matrixContainer = matrixManager.getMatricies(element.getType());
+    matrixContainer.clear();
 
     const RRVector &iN = RElement::getMassVector(element.getType());
     const RRMatrix &iNiN = RElement::getMassMatrix(element.getType());
     double wt = RElement::getTotalWeightFactor(element.getType());
     const RRMatrix &B = this->shapeDerivations[elementID]->getDerivative(0);
+    double detJ = std::fabs(this->shapeDerivations[elementID]->getJacobian(0));
 
-    // velocity divergence
-    RRVector &vdiv = matrixCotainer.vdiv;
-    vdiv.fill(0.0);
-    // element length scale
-    double h = 0.0;
+    // Mean velocity and heat source of the element
+    RR3Vector ve(0.0,0.0,0.0);
+    double q = 0.0;
+    for (uint n=0;n<nen;n++)
+    {
+        uint nodeID = element.getNodeId(n);
+        ve[0] += this->nodeVelocity.x[nodeID] / double(nen);
+        ve[1] += this->nodeVelocity.y[nodeID] / double(nen);
+        ve[2] += this->nodeVelocity.z[nodeID] / double(nen);
+        q += this->nodeHeat[nodeID] / double(nen);
+    }
+    RRVector &sv = matrixContainer.sv;
+    for (uint n=0;n<nen;n++)
+    {
+        sv[n] = ve[0] * B[n][0] + ve[1] * B[n][1] + ve[2] * B[n][2];
+    }
+    double tau = this->findStabilization(elementID,sv,ve.length());
 
     for (uint m=0;m<nen;m++)
     {
-        vdiv[m] += ve[0] * B[m][0] + ve[1] * B[m][1] + ve[2] * B[m][2];
-        h += std::fabs(s[0]*B[m][0] + s[1]*B[m][1] + s[2]*B[m][2]);
-    }
-    if (h != 0.0)
-    {
-        h = 2.0/h;
-    }
-    // Reynolds numbers
-    double Re(k == 0.0 ? 0.0 : mvh * h / (2.0 * k));
-
-    // SUPG stabilization parameter
-    double Tsupg = 0.0;
-    if (mvh > 0.0)
-    {
-        Tsupg = h / (2.0 * mvh);
-        if (Re > 0.0 && Re <= 3.0)
+        // Integral of velocity weighted with shape function of node m
+        RR3Vector v(0.0,0.0,0.0);
+        for (uint o=0;o<nen;o++)
         {
-            Tsupg *= Re / 3.0;
+            uint nodeID = element.getNodeId(o);
+            v[0] += iNiN[m][o] * this->nodeVelocity.x[nodeID];
+            v[1] += iNiN[m][o] * this->nodeVelocity.y[nodeID];
+            v[2] += iNiN[m][o] * this->nodeVelocity.z[nodeID];
         }
-    }
-
-    for (uint m=0;m<nen;m++)
-    {
         for (uint n=0;n<nen;n++)
         {
-            // m matrix
-            if (unsteady)
-            {
-                me[m][n] = ca * iNiN[m][n];
-            }
-            // c matrix
-            ce[m][n] = ca * iN[m] * vdiv[n];
-            // k matrix - the weak form of -div(k*grad(T)), which enters with
-            // the same sign as the advection term c.
-            ke[m][n] = k * wt * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
-            // k~ matrix
-            kte[m][n] = Tsupg * ca * vdiv[m] * vdiv[n] * wt;
-            // y~ matrix
-            yte[m][n] = Tsupg * vdiv[m] * wt;
+            matrixContainer.me[m][n] = detJ * ca * iNiN[m][n];
+            matrixContainer.ce[m][n] = detJ * ca * (v[0] * B[n][0] + v[1] * B[n][1] + v[2] * B[n][2] + wt * tau * sv[m] * sv[n]);
+            matrixContainer.ke[m][n] = detJ * k * wt * (B[m][0] * B[n][0] + B[m][1] * B[n][1] + B[m][2] * B[n][2]);
         }
-        // f vector
-        fv[m] = this->nodeHeat[element.getNodeId(m)] * iN[m];
+        matrixContainer.fv[m] = detJ * (iN[m] * this->nodeHeat[element.getNodeId(m)] + wt * tau * sv[m] * q);
     }
 
-    // Assembly element level matrixes
-    for (uint m=0;m<nen;m++)
+    this->combineElementTerms(matrixContainer,Ae,be,element);
+}
+
+void RSolverFluidHeat::combineElementTerms(FluidHeatMatrixContainer &matrixContainer, RRMatrix &Ae, RRVector &be, const RElement &element) const
+{
+    uint nen = element.size();
+
+    RRMatrix &me = matrixContainer.me;
+    RRMatrix &ce = matrixContainer.ce;
+    const RRMatrix &ke = matrixContainer.ke;
+    const RRVector &fv = matrixContainer.fv;
+
+    if (!this->pModel->getTimeSolver().getEnabled())
     {
-        for (uint n=0;n<nen;n++)
+        for (uint m=0;m<nen;m++)
         {
-            if (unsteady)
-            {
-                Ae[m][n] = me[m][n] + cte[m][n]
-                         + alpha * dt * (  ce[m][n]  + ke[m][n]
-                                         + kte[m][n] + yte[m][n] );
-            }
-            else
-            {
-                Ae[m][n] = ce[m][n] + ke[m][n]
-                         + kte[m][n] + yte[m][n];
-            }
-        }
-        if (unsteady)
-        {
-            be[m] = dt * fv[m];
             for (uint n=0;n<nen;n++)
             {
-                be[m] += (me[m][n] + cte[m][n] - (1.0 - alpha) * dt * (ce[m][n] + ke[m][n] + kte[m][n] + yte[m][n]))
-                       * this->nodeTemperature[element.getNodeId(n)];
+                Ae[m][n] = ce[m][n] + ke[m][n];
             }
-        }
-        else
-        {
             be[m] = fv[m];
+        }
+        return;
+    }
+
+    // Stabilized advection is accurate at walls, but it can overshoot, and where the computed velocity is
+    // not exactly divergence free, such errors can grow with time. Nodes which are hotter or colder than all
+    // of their neighbours are therefore connected to them by artificial conduction, as small as needed to
+    // remove positive off-diagonal terms, and their heat capacity is lumped. This pulls them back towards
+    // their neighbours. It is not used everywhere, since it would multiply the heat transfer at walls.
+    // Nodes with prescribed temperature are never marked.
+    for (uint m=0;m<nen;m++)
+    {
+        for (uint n=m+1;n<nen;n++)
+        {
+            if (!this->extremeNodes[element.getNodeId(m)] && !this->extremeNodes[element.getNodeId(n)])
+            {
+                continue;
+            }
+            double d = std::max(0.0,std::max(ce[m][n] + ke[m][n],ce[n][m] + ke[n][m]));
+            ce[m][n] -= d;
+            ce[n][m] -= d;
+            ce[m][m] += d;
+            ce[n][n] += d;
+
+            double mass = me[m][n];
+            me[m][n] -= mass;
+            me[n][m] -= mass;
+            me[m][m] += mass;
+            me[n][n] += mass;
         }
     }
 
-    double detJ = this->shapeDerivations[elementID]->getJacobian(0);
-    Ae *= detJ;
-    be *= detJ;
+    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
+    double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
+
+    for (uint m=0;m<nen;m++)
+    {
+        be[m] = dt * fv[m];
+        for (uint n=0;n<nen;n++)
+        {
+            double rate = ce[m][n] + ke[m][n];
+            Ae[m][n] = me[m][n] + alpha * dt * rate;
+            be[m] += (me[m][n] - (1.0 - alpha) * dt * rate) * this->nodeTemperature[element.getNodeId(n)];
+        }
+    }
 }
 
 void RSolverFluidHeat::assemblyMatrix(unsigned int elementID, const RRMatrix &Ae, const RRVector &be)

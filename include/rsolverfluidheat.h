@@ -6,6 +6,7 @@
 
 #include "rmatrixmanager.h"
 #include "rsolvergeneric.h"
+#include "rturbulentmixing.h"
 
 class FluidHeatMatrixContainer;
 
@@ -16,7 +17,7 @@ class RSolverFluidHeat : public RSolverGeneric
 
         //! Element heat capacity vector.
         RRVector elementCapacity;
-        //! Element thermal conduction vector.
+        //! Element thermal conduction vector, including mixing by eddies.
         RRVector elementConduction;
         //! Element density vector.
         RRVector elementDensity;
@@ -30,6 +31,13 @@ class RSolverFluidHeat : public RSolverGeneric
         RRVector nodeTemperatureIterate;
         //! Node heat vector.
         RRVector nodeHeat;
+        //! Heat flux into the fluid through surface elements, from heat condition and radiation.
+        RRVector elementWallHeat;
+        //! Change of the heat flux with temperature of the wall, caused by radiation.
+        //! The flux is elementWallHeat - elementWallSink * Tw.
+        RRVector elementWallSink;
+        //! Nodes of surface elements with the heat flux.
+        RBVector heatedNodes;
         //! Element heat vector.
         RRVector elementHeat;
         //! Element radiation heat vector.
@@ -39,10 +47,15 @@ class RSolverFluidHeat : public RSolverGeneric
         //! Element heat flux vector.
         std::vector<RR3Vector> elementHeatFlux;
 
-        //! Element velocity.
-        RSolverCartesianVector<RRVector> elementVelocity;
         //! Node velocity.
         RSolverCartesianVector<RRVector> nodeVelocity;
+
+        //! Mixing by eddies and the treatment of walls in a turbulent flow.
+        //! Nodes of such walls hold temperature of the fluid while the solver runs.
+        RTurbulentMixing turbulentMixing;
+
+        //! Nodes hotter or colder than all of their neighbours, in a transient analysis.
+        RBVector extremeNodes;
 
         //! Stream velocity.
         double streamVelocity;
@@ -178,6 +191,19 @@ class RSolverFluidHeat : public RSolverGeneric
 
         //! Clear element shape derivatives.
         void clearShapeDerivatives();
+
+        //! Return SUPG stabilization parameter of the element.
+        //! sv is the derivative of shape functions along the flow multiplied by speed.
+        double findStabilization(uint elementID, const RRVector &sv, double speed) const;
+
+        //! Find nodes which are hotter or colder than all of their neighbours.
+        void findExtremeNodes();
+
+        //! Compute terms of a boundary face with backflow.
+        void computeSurfaceElement(unsigned int elementID, RRMatrix &Ae, RRVector &be);
+
+        //! Combine integrated terms of the element to its matrix and right hand side.
+        void combineElementTerms(FluidHeatMatrixContainer &matrixContainer, RRMatrix &Ae, RRVector &be, const RElement &element) const;
 
         //! Compute element matrix.
         void computeElement(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidHeatMatrixContainer> &matrixManager);

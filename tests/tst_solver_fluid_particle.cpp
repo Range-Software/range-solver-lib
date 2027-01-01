@@ -225,6 +225,8 @@ private slots:
     void transientFrontReachesOutlet();
     void steadyDiffusionIsLinear();
     void steadyFluxDiffusionIsLinear();
+    void steadyTurbulentDiffusionIsLinear_data();
+    void steadyTurbulentDiffusionIsLinear();
     void steadyMassTransferDiffusionIsLinear();
     void steadyAdvectionDiffusionProfile_data();
     void steadyAdvectionDiffusionProfile();
@@ -432,6 +434,62 @@ void TestSolverFluidParticle::steadyFluxDiffusionIsLinear()
         double c = nodeValue(model,R_VARIABLE_PARTICLE_CONCENTRATION,i);
         double x = model.getNode(i).getX();
         double expected = flux / diffusionCoefficient * (1.0 - x);
+        QVERIFY2(std::fabs(c-expected) < 1.0e-6,
+                 qPrintable(QString("Node %1 (x = %2): c = %3, expected %4").arg(i).arg(x).arg(c).arg(expected)));
+    }
+}
+
+void TestSolverFluidParticle::steadyTurbulentDiffusionIsLinear_data()
+{
+    QTest::addColumn<double>("diffusionCoefficient");
+    QTest::newRow("no molecular diffusion") << 0.0;
+    QTest::newRow("molecular diffusion") << 1.0e-3;
+}
+
+//! Eddies add turbulent viscosity / (density * turbulent Schmidt number) to the diffusion coefficient.
+void TestSolverFluidParticle::steadyTurbulentDiffusionIsLinear()
+{
+    const uint nx = 6;
+    const uint nyz = 2;
+    const double turbulentViscosity = 2.0e-3;
+    QFETCH(double,diffusionCoefficient);
+    const double flux = 2.0e-3;
+
+    RModel model = buildCube(0.0,0.0,false,nx,nyz);
+    addEndFaces(model,nx,nyz,0.0,0.0,false);
+
+    RBoundaryCondition fluxBc(R_BOUNDARY_CONDITION_PARTICLE_FLUX);
+    fluxBc.getComponent(fluxBc.findComponentPosition(R_VARIABLE_PARTICLE_FLUX)).add(0.0,flux);
+    model.getSurface(0).addBoundaryCondition(fluxBc);
+
+    RBoundaryCondition concentrationBc(R_BOUNDARY_CONDITION_PARTICLE_CONCENTRATION);
+    concentrationBc.getComponent(concentrationBc.findComponentPosition(R_VARIABLE_PARTICLE_CONCENTRATION)).add(0.0,0.0);
+    model.getSurface(1).addBoundaryCondition(concentrationBc);
+
+    model.getProblemSetup().getParticleSetup().setDiffusionCoefficient(diffusionCoefficient);
+    model.getTimeSolver().setEnabled(false);
+
+    RSolver solver(model,QString(),QString());
+
+    // Solver clears results on construction. No wall touches the volume, y+ is zero.
+    setNodeVariable(model,R_VARIABLE_Y_PLUS,{ RRVector(model.getNNodes(),0.0) });
+    RVariable &variable = model.getVariable(model.addVariable(R_VARIABLE_TURBULENT_VISCOSITY));
+    variable.setApplyType(R_VARIABLE_APPLY_ELEMENT);
+    variable.resize(1,model.getNElements());
+    for (uint i=0;i<model.getNElements();i++)
+    {
+        variable.setValue(0,i,turbulentViscosity);
+    }
+
+    solver.run();
+
+    const double effectiveCoefficient = diffusionCoefficient + turbulentViscosity / (density * 0.7);
+
+    for (uint i=0;i<model.getNNodes();i++)
+    {
+        double c = nodeValue(model,R_VARIABLE_PARTICLE_CONCENTRATION,i);
+        double x = model.getNode(i).getX();
+        double expected = flux / effectiveCoefficient * (1.0 - x);
         QVERIFY2(std::fabs(c-expected) < 1.0e-6,
                  qPrintable(QString("Node %1 (x = %2): c = %3, expected %4").arg(i).arg(x).arg(c).arg(expected)));
     }

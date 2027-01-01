@@ -172,25 +172,12 @@ void RSolverFluidParticle::prepare()
 
     if (this->taskIteration == 0 || this->meshChanged)
     {
-        this->generateNodeBook(R_PROBLEM_FLUID_PARTICLE);
         this->findBoundaryFaces();
     }
+    // Rebuilt on every pass, nodes of walls in a turbulent flow are released below.
+    this->generateNodeBook(R_PROBLEM_FLUID_PARTICLE);
 
     this->generateNodeVariableVector(R_VARIABLE_PARTICLE_CONCENTRATION,this->elementConcentration,concentrationSetValues,this->nodeConcentration,this->firstRun,this->firstRun);
-    this->concentrationNorm = RRVector::euclideanNorm(this->nodeConcentration);
-    this->restorePreviousTimeStep(this->nodeConcentration,this->nodeConcentrationOld,this->concentrationOldTimeStep);
-    // Model is downscaled at this point - diffusion coefficient [m^2/s] must be scaled as well.
-    double diffusionCoefficient = std::max(this->pModel->getProblemSetup().getParticleSetup().getDiffusionCoefficient(),0.0)
-                                * std::pow(this->scales.getMetre(),2) / this->scales.getSecond();
-    this->elementDiffusion.resize(this->pModel->getNElements());
-    this->elementDiffusion.fill(diffusionCoefficient);
-
-    this->generateNodeRateVector();
-
-    RBVector surfaceSetValues;
-    this->generateVariableVector(R_VARIABLE_PARTICLE_FLUX,this->elementFlux,surfaceSetValues,true,false,false);
-    this->generateVariableVector(R_VARIABLE_PARTICLE_MASS_TRANSFER_COEFFICIENT,this->elementMassTransferCoefficient,surfaceSetValues,true,false,false);
-    this->generateVariableVector(R_VARIABLE_PARTICLE_AMBIENT_CONCENTRATION,this->elementAmbientConcentration,surfaceSetValues,true,false,false);
 
     // Model is downscaled at this point - saturation must be scaled same as concentration.
     this->maximumSaturation = std::max(this->pModel->getProblemSetup().getParticleSetup().getMaximumSaturation(),0.0)
@@ -206,7 +193,50 @@ void RSolverFluidParticle::prepare()
     {
         this->clearShapeDerivatives();
         this->computeShapeDerivatives();
+        this->turbulentMixing.meshChanged();
     }
+
+    // Model is downscaled at this point - diffusion coefficient [m^2/s] must be scaled as well.
+    double diffusionCoefficient = std::max(this->pModel->getProblemSetup().getParticleSetup().getDiffusionCoefficient(),0.0)
+                                * std::pow(this->scales.getMetre(),2) / this->scales.getSecond();
+    this->elementDiffusion.resize(this->pModel->getNElements());
+    this->elementDiffusion.fill(diffusionCoefficient);
+    if (RTurbulentMixing::isAvailable(*this->pModel))
+    {
+        RLogger::info("Contaminant is carried also by eddies, turbulent Schmidt number is %g\n",RTurbulentMixing::schmidtNumber);
+    }
+    RRVector elementViscosity;
+    RRVector elementVolume;
+    this->generateMaterialVecor(RMaterialProperty::DynamicViscosity,elementViscosity);
+    this->generateMaterialVecor(RMaterialProperty::Density,elementVolume);
+    for (uint i=0;i<elementVolume.size();i++)
+    {
+        elementVolume[i] = (elementVolume[i] > 0.0) ? 1.0 / elementVolume[i] : 0.0;
+    }
+    this->turbulentMixing.addToConductivity(*this->pModel,
+                                            this->computableElements,
+                                            elementViscosity,
+                                            elementVolume,
+                                            RTurbulentMixing::schmidtNumber,
+                                            this->elementDiffusion);
+    this->turbulentMixing.releaseWalls(*this->pModel,
+                                       this->problemType,
+                                       this->computableElements,
+                                       this->shapeDerivations,
+                                       RBVector(this->pModel->getNNodes(),false),
+                                       this->nodeBook,
+                                       this->nodeConcentration);
+
+    this->concentrationNorm = RRVector::euclideanNorm(this->nodeConcentration);
+    this->restorePreviousTimeStep(this->nodeConcentration,this->nodeConcentrationOld,this->concentrationOldTimeStep);
+
+    this->generateNodeRateVector();
+
+    RBVector surfaceSetValues;
+    this->generateVariableVector(R_VARIABLE_PARTICLE_FLUX,this->elementFlux,surfaceSetValues,true,false,false);
+    this->generateVariableVector(R_VARIABLE_PARTICLE_MASS_TRANSFER_COEFFICIENT,this->elementMassTransferCoefficient,surfaceSetValues,true,false,false);
+    this->generateVariableVector(R_VARIABLE_PARTICLE_AMBIENT_CONCENTRATION,this->elementAmbientConcentration,surfaceSetValues,true,false,false);
+
     if (this->taskIteration == 0)
     {
         this->streamVelocity = RSolverFluid::computeStreamVelocity(*this->pModel,this->nodeVelocity,false);
@@ -273,6 +303,13 @@ void RSolverFluidParticle::prepare()
             else if (R_ELEMENT_TYPE_IS_SURFACE(element.getType()) && this->volumeFaces[elementID])
             {
                 this->computeSurfaceElement(elementID,Ae,be);
+
+                const RTimeSolver &rTimeSolver = this->pModel->getTimeSolver();
+                this->turbulentMixing.addWallTerms(*this->pModel,
+                                                   elementID,
+                                                   rTimeSolver.getEnabled() ? rTimeSolver.getCurrentTimeStepSize() : 1.0,
+                                                   Ae,
+                                                   be);
             }
             this->assemblyMatrix(elementID,Ae,be,Ap[omp_get_thread_num()],bp[omp_get_thread_num()]);
         }
@@ -348,6 +385,8 @@ void RSolverFluidParticle::solve()
         }
     }
 
+    this->turbulentMixing.setFluidValues(this->nodeConcentration);
+
     double c = RRVector::euclideanNorm(this->nodeConcentration);
 
     this->cvgC = (c - this->concentrationNorm) / this->scales.findScaleFactor(R_VARIABLE_PARTICLE_CONCENTRATION);
@@ -367,6 +406,19 @@ void RSolverFluidParticle::store()
     RLogger::info("Storing results\n");
     RLogger::indent();
 
+    // Nodes of walls hold concentration of the fluid next to the wall
+    RRVector concentrationValues(this->nodeConcentration);
+    RRVector sinks(this->pModel->getNElements(),0.0);
+    RRVector sources(this->pModel->getNElements(),0.0);
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const double q = this->elementFlux[i];
+        const double beta = std::max(this->elementMassTransferCoefficient[i],0.0);
+        sinks[i] = beta + ((q > 0.0 && this->maximumSaturation > 0.0) ? q / this->maximumSaturation : 0.0);
+        sources[i] = q + beta * this->elementAmbientConcentration[i];
+    }
+    this->turbulentMixing.applyWallValues(*this->pModel,sinks,sources,concentrationValues);
+
     // Concentration
     uint concentrationPos = this->pModel->findVariable(R_VARIABLE_PARTICLE_CONCENTRATION);
     if (concentrationPos == RConstants::eod)
@@ -383,7 +435,7 @@ void RSolverFluidParticle::store()
     concentration.resize(1,this->pModel->getNNodes());
     for (uint i=0;i<this->pModel->getNNodes();i++)
     {
-        concentration.setValue(0,i,this->nodeConcentration[i]);
+        concentration.setValue(0,i,concentrationValues[i]);
     }
 
     // Relative saturation
@@ -402,7 +454,7 @@ void RSolverFluidParticle::store()
         relativeSaturation.resize(1,this->pModel->getNNodes());
         for (uint i=0;i<this->pModel->getNNodes();i++)
         {
-            relativeSaturation.setValue(0,i,this->nodeConcentration[i] / this->maximumSaturation);
+            relativeSaturation.setValue(0,i,concentrationValues[i] / this->maximumSaturation);
         }
     }
     else if (relativeSaturationPos != RConstants::eod)
@@ -471,55 +523,6 @@ void RSolverFluidParticle::clearShapeDerivatives()
         delete this->shapeDerivations[i];
     }
     this->shapeDerivations.clear();
-}
-
-void RSolverFluidParticle::findBoundaryFaces()
-{
-    this->boundaryFaces.resize(this->pModel->getNElements());
-    this->boundaryFaces.fill(false);
-    this->volumeFaces.resize(this->pModel->getNElements());
-    this->volumeFaces.fill(false);
-
-    // Node -> computable volume elements.
-    std::vector<std::vector<uint>> nodeToVolumeElements(this->pModel->getNNodes());
-    for (uint i=0;i<this->pModel->getNElements();i++)
-    {
-        const RElement &rElement = this->pModel->getElement(i);
-        if (!R_ELEMENT_TYPE_IS_VOLUME(rElement.getType()) || !this->computableElements[i])
-        {
-            continue;
-        }
-        for (uint j=0;j<rElement.size();j++)
-        {
-            nodeToVolumeElements[rElement.getNodeId(j)].push_back(i);
-        }
-    }
-
-    // A face of exactly one volume element lies on the boundary - faces between two volumes are skipped.
-    for (uint i=0;i<this->pModel->getNElements();i++)
-    {
-        const RElement &rElement = this->pModel->getElement(i);
-        if (!R_ELEMENT_TYPE_IS_SURFACE(rElement.getType()) || rElement.size() == 0)
-        {
-            continue;
-        }
-        uint nVolumeElements = 0;
-        for (uint volumeElementID : nodeToVolumeElements[rElement.getNodeId(0)])
-        {
-            const RElement &rVolumeElement = this->pModel->getElement(volumeElementID);
-            bool hasAllNodes = true;
-            for (uint j=1;j<rElement.size() && hasAllNodes;j++)
-            {
-                hasAllNodes = rVolumeElement.hasNodeId(rElement.getNodeId(j));
-            }
-            if (hasAllNodes)
-            {
-                nVolumeElements++;
-            }
-        }
-        this->boundaryFaces[i] = (nVolumeElements == 1);
-        this->volumeFaces[i] = (nVolumeElements > 0);
-    }
 }
 
 void RSolverFluidParticle::computeSurfaceElement(unsigned int elementID, RRMatrix &Ae, RRVector &be)
@@ -622,11 +625,17 @@ void RSolverFluidParticle::computeSurfaceElement(unsigned int elementID, RRMatri
         }
     }
 
+    // At a wall in a turbulent flow these depend on concentration of the wall, nodes hold concentration
+    // of the fluid next to it.
+    double sink = beta + sq;
+    double source = q + beta * cInf;
+    this->turbulentMixing.moveSourceToFluid(elementID,sink,source);
+
     for (uint m=0;m<nen;m++)
     {
         uint nodeID = element.getNodeId(m);
-        double r = (beta + sq) * nodeArea;
-        double f = (q + beta * cInf) * nodeArea;
+        double r = sink * nodeArea;
+        double f = source * nodeArea;
         if (unsteady)
         {
             Ae[m][m] = dt * (alpha * r + rb[m]);

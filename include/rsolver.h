@@ -50,6 +50,9 @@ class RSolver
 
     protected:
 
+        //! Run a steady-state analysis.
+        void runSteadyState();
+
         //! Run single solver.
         void runSingle();
 

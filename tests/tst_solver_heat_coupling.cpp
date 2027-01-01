@@ -4,6 +4,8 @@
 
 #include "rml_model.h"
 #include "rsolver.h"
+#include "rsolverfluid.h"
+#include "rturbulentmixing.h"
 
 namespace
 {
@@ -277,6 +279,7 @@ private slots:
     void fluidHeatSource();
     void conductingFluid();
     void advectingFluid();
+    void turbulentFluid();
     void transientRepeatedSolveAdvancesOneTimeStep_data();
     void transientRepeatedSolveAdvancesOneTimeStep();
     void transientCouplingDoesNotDependOnIterations();
@@ -386,6 +389,75 @@ void TestSolverHeatCoupling::advectingFluid()
     QVERIFY(expected < atRest - 1.0);
 
     double computed = nodeTemperature(model,nodeId(nSolidSlices,0,0));
+    QVERIFY2(std::fabs(computed - expected) < 1.0e-2,
+             qPrintable(QString("interface %1 K, expected %2 K").arg(computed).arg(expected)));
+}
+
+void TestSolverHeatCoupling::turbulentFluid()
+{
+    // Eddies carry heat across the fluid slab, in its first layer of elements
+    // according to the law of the wall. Results of the turbulence model are
+    // prescribed, mean velocity across the slab is zero.
+    const double viscosity = 1.0e-3;
+    const double turbulentViscosity = 5.0e-3;
+    const double yPlus = 60.0;
+    // Viscosity ratio y+/u+ of Spalding's law of the wall
+    const double uPlus = [yPlus]()
+    {
+        double u = 0.0;
+        double y = 0.0;
+        double lower = 0.0;
+        double upper = 1.0e6;
+        for (uint i=0;i<100;i++)
+        {
+            const double re = 0.5 * (lower + upper);
+            RSolverFluid::findWallLaw(re,u,y);
+            (y > yPlus ? upper : lower) = re;
+        }
+        return u;
+    }();
+
+    RModel model = buildSlabs(true,false);
+    setVelocity(model,0.0);
+    setCoupledTasks(model,10);
+
+    const uint viscosityPosition = model.addVariable(R_VARIABLE_TURBULENT_VISCOSITY);
+    const uint yPlusPosition = model.addVariable(R_VARIABLE_Y_PLUS);
+    RVariable &viscosityVariable = model.getVariable(viscosityPosition);
+    viscosityVariable.setApplyType(R_VARIABLE_APPLY_ELEMENT);
+    viscosityVariable.resize(1,model.getNElements());
+    RVariable &yPlusVariable = model.getVariable(yPlusPosition);
+    yPlusVariable.setApplyType(R_VARIABLE_APPLY_NODE);
+    yPlusVariable.resize(1,model.getNNodes());
+    for (uint i=0;i<model.getNNodes();i++)
+    {
+        const bool wall = (i >= nodeId(nSolidSlices,0,0) && i <= nodeId(nSolidSlices,1,1));
+        yPlusVariable.setValue(0,i,wall ? yPlus : 0.0);
+    }
+    for (uint i=0;i<model.getNElements();i++)
+    {
+        const RElement &rElement = model.getElement(i);
+        bool wall = false;
+        for (uint j=0;j<rElement.size();j++)
+        {
+            wall = wall || yPlusVariable.getValue(0,rElement.getNodeId(j)) > 0.0;
+        }
+        viscosityVariable.setValue(0,i,wall ? viscosity * (yPlus/uPlus - 1.0) : turbulentViscosity);
+    }
+
+    QString errorMessage;
+    QVERIFY2(runSolver(model,errorMessage),errorMessage.toUtf8().constData());
+
+    const double prandtlNumber = viscosity * fluidCapacity / fluidConductivity;
+    const double wallConductivity = fluidConductivity * prandtlNumber * yPlus / RTurbulentMixing::findWallLaw(yPlus,prandtlNumber);
+    const double conductivity = fluidConductivity + fluidCapacity * turbulentViscosity / RTurbulentMixing::prandtlNumber;
+    const double slice = fluidLength / double(nFluidSlices);
+    const double fluidResistance = slice / wallConductivity + (fluidLength - slice) / conductivity;
+    const double solidResistance = solidLength / solidConductivity;
+    const double expected = (hotTemperature * fluidResistance + coldTemperature * solidResistance) / (fluidResistance + solidResistance);
+    QVERIFY(expected < exactInterfaceTemperature(0.0) - 10.0);
+
+    const double computed = nodeTemperature(model,nodeId(nSolidSlices,0,0));
     QVERIFY2(std::fabs(computed - expected) < 1.0e-2,
              qPrintable(QString("interface %1 K, expected %2 K").arg(computed).arg(expected)));
 }

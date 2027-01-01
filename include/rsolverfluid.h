@@ -6,6 +6,7 @@
 
 #include <rml_element_shape_derivation.h>
 
+#include "rkepsilonmodel.h"
 #include "rmatrixmanager.h"
 #include "rsolvergeneric.h"
 
@@ -21,6 +22,9 @@ class RSolverFluid : public RSolverGeneric
         //! Guards against a nearly singular system, whose increments are small
         //! because it can not move rather than because it has arrived.
         static const double residualDropRatio;
+        //! Largest relative difference between inflow and outflow which is not
+        //! reported.
+        static const double maxFlowDifference;
 
         //! Step of the central difference used by verifyJacobian().
         static const double differenceStep;
@@ -67,6 +71,23 @@ class RSolverFluid : public RSolverGeneric
         RRVector elementDensity;
         //! Element viscosity.
         RRVector elementViscosity;
+        //! Element turbulent viscosity, in elements touching a wall the part
+        //! which the wall treatment adds. Zero in a laminar flow.
+        RRVector elementTurbulentViscosity;
+        //! Dimensionless wall distance of the first nodes off the wall, stored
+        //! on wall nodes. Zero elsewhere.
+        RRVector nodeYPlus;
+        //! Node distance to the nearest wall.
+        RRVector nodeWallDistance;
+        //! Distance of element center to the nearest wall.
+        RRVector elementWallDistance;
+        //! Nodes held by a wall.
+        RBVector wallNodes;
+        //! Whether a turbulence model is used. It needs a wall to find distance to.
+        bool turbulent;
+        //! Turbulent kinetic energy and its dissipation rate, used by k-epsilon
+        //! model only.
+        RKEpsilonModel kEpsilonModel;
 
         //! Average density.
         double avgRo;
@@ -126,6 +147,10 @@ class RSolverFluid : public RSolverGeneric
         //! Whether the element routines take their stabilisation parameters
         //! from the vectors below instead of from the field being assembled.
         bool freezeStabilization;
+        //! Lost flow has been reported and has not recovered since.
+        bool lostFlowReported;
+        //! Laminar flow with high Reynolds number has been reported.
+        bool highReynoldsNumberReported;
         //! Element velocity magnitude and direction held fixed while the
         //! Jacobian check perturbs the field. Without them the difference would
         //! also measure the derivative of the stabilisation parameters, which
@@ -143,6 +168,10 @@ class RSolverFluid : public RSolverGeneric
 
         //! Check if solver has converged.
         bool hasConverged() const override;
+
+        //! Warn if inflow and outflow differ and if flow computed as laminar is
+        //! probably turbulent. Results are not changed.
+        void finishTask() override;
 
         //! Ask for the assembled matrix to be compared against a finite
         //! difference of the residual, once, on the next solve.
@@ -173,6 +202,9 @@ class RSolverFluid : public RSolverGeneric
         //! Store solver results.
         void store() override;
 
+        //! Store variable with one value per node or element.
+        void storeScalar(RVariableType variableType, RVariableApplyType applyType, const RRVector &values);
+
         //! Process statistics.
         void statistics() override;
 
@@ -190,6 +222,32 @@ class RSolverFluid : public RSolverGeneric
 
         //! Clear element shape derivatives.
         void clearShapeDerivatives();
+
+        //! Find distance of nodes and elements to the nearest wall.
+        //! Return false if no wall touches the fluid.
+        bool computeWallDistance();
+
+        //! Return the largest Reynolds number ro*v*y/mu, where y is the distance
+        //! to the nearest wall. In developed laminar flow through a pipe it is
+        //! equal to the usual one, from mean velocity and diameter: velocity in
+        //! the middle is twice the mean one and the wall is half of the diameter
+        //! away. Return zero without walls.
+        //! Velocity is taken from the model, in its units.
+        double findReynoldsNumber();
+
+        //! Warn once if flow computed as laminar is probably turbulent.
+        void checkReynoldsNumber();
+
+        //! Return true if flow is computed with k-epsilon model.
+        bool usesKEpsilonModel() const;
+
+        //! Compute turbulent kinetic energy and its dissipation rate from the current
+        //! velocity field. Return false if there was no turbulence to start from
+        //! and only initial values were set.
+        bool computeKEpsilon();
+
+        //! Compute turbulent viscosity from the current velocity field.
+        void computeTurbulentViscosity();
 
         //! Compute element matrix.
         void computeElement(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidMatrixContainer> &matrixManager);
@@ -241,10 +299,30 @@ class RSolverFluid : public RSolverGeneric
 
     public:
 
+        //! Find volume flow rates in and out through the boundary of given volume
+        //! elements from the velocity stored in the model.
+        static void findFlowRates(const RModel &rModel, const RBVector &elements, double &inflow, double &outflow);
+
+        //! Limit SUPG stabilization parameter in a transient analysis. On its own
+        //! it is the time in which flow crosses half of the element, which in
+        //! nearly still fluid is many time steps. Weighting of the acceleration
+        //! would then outgrow the inertia and the solution would grow without
+        //! limits. The limited value stays below half of the time step.
+        static double limitByTimeStep(double tau, double dt);
+
         //! Find stream velocity.
         static double computeStreamVelocity(const RModel &rModel,
                                             const RSolverCartesianVector<RRVector> &nodeVelocity,
                                             bool averageBased);
+
+        //! Find dimensionless velocity u+ and wall distance y+ from the Reynolds
+        //! number u*y/nu of a point near a wall, using the law of the wall of
+        //! Spalding, which holds from the wall up to the logarithmic layer.
+        static void findWallLaw(double wallReynolds, double &uPlus, double &yPlus);
+
+        //! Find dimensionless wall distance from the ratio y+/u+ of the law of the wall,
+        //! which is the ratio of effective and molecular viscosity of elements at walls.
+        static double findYPlus(double viscosityRatio);
 
 };
 

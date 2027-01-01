@@ -77,6 +77,15 @@ class RSolverGeneric
         RBVector includableElements;
         //! Surface element inward orientation (if normal is pointing inside computable volume element).
         RBVector inwardElements;
+        //! Surface elements on the boundary of the computed volume (a face of exactly one volume element).
+        //! Found by findBoundaryFaces().
+        RBVector boundaryFaces;
+        //! Surface elements which are a face of at least one computed volume element.
+        //! Found by findBoundaryFaces().
+        RBVector volumeFaces;
+        //! Computed volume element behind a boundary face, RConstants::eod elsewhere.
+        //! Found by findBoundaryFaces().
+        RUVector boundaryFaceVolumes;
         //! Second order elements of the model while the solver works with first order ones (see supportsSecondOrder()).
         std::vector<RElement> secondOrderElements;
 
@@ -105,6 +114,13 @@ class RSolverGeneric
 
         //! Check if solver has converged.
         virtual bool hasConverged() const = 0;
+
+        //! Called once all iterations of a task group are finished, in a transient
+        //! analysis in every time step. Results are stored in the model.
+        virtual void finishTask();
+
+        //! Called once at the end of a steady-state analysis with the number of times the solver has run.
+        virtual void finishSteadyState(uint nExecutions);
 
         //! Number of modes the last eigen-value solve actually produced. The
         //! eigen-value solver can return fewer than were requested, so the
@@ -192,6 +208,15 @@ class RSolverGeneric
         //! Generate material element vector.
         void generateMaterialVecor(RMaterialProperty::Type materialPropertyType, RRVector &materialPropertyValues) const;
 
+        //! Find how radiation of surface elements changes with their temperature T. Radiative heat solver gives
+        //! heat Qr at temperature Tr, and heat at a different temperature is
+        //!   Qr + coefficient * (Tr - T)
+        //! Without it radiation would be a fixed heat, which can not cool a surface to a balance.
+        //! Coefficient is zero where there is no radiation.
+        void findRadiationCoefficient(const RRVector &nodeTemperature,
+                                      RRVector &coefficient,
+                                      RRVector &radiationTemperature) const;
+
         //! Generate variable element vector from applied environment/initial/boundary condition.
         void generateVariableVector(RVariableType variableType,
                                     RRVector &variableValues,
@@ -260,6 +285,9 @@ class RSolverGeneric
 
         //! Print results statistics.
         void printStats(RVariableType variableType) const;
+
+        //! Find surface elements on the boundary of the computed volume.
+        void findBoundaryFaces();
 
 };
 

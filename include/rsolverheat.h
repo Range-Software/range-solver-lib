@@ -32,6 +32,9 @@ class RSolverHeat : public RSolverGeneric
         RRVector elementHeatRateVolume;
         //! Element radiation heat vector.
         RRVector elementRadiativeHeat;
+        //! Change of radiation heat with temperature, and temperature at which the heat was found.
+        RRVector elementRadiationCoefficient;
+        RRVector elementRadiationTemperature;
         //! Element joule heat.
         RRVector elementJouleHeat;
         //! Element heat flux vector.
@@ -45,6 +48,18 @@ class RSolverHeat : public RSolverGeneric
         RRVector fluidWallHtt;
         //! Whether any wall took its convection from the fluid heat solver.
         bool wallCoupled;
+        //! Whether heat transfer of any surface depends on its temperature by natural convection.
+        bool naturalConvection;
+        //! Mean heat transfer coefficient of an entity cooled by natural convection, as it was solved with
+        //! and as it is at the computed temperature, and mean size of their difference [W/(m^2*K)].
+        struct NaturalConvectionChange
+        {
+            QString entityName;
+            double usedHtc;
+            double newHtc;
+            double difference;
+        };
+        std::vector<NaturalConvectionChange> naturalConvectionChanges;
         //! Temperature convergence - relative size of the last temperature change.
         double cvgT;
         //! Element heat transfer coefficient.
@@ -64,6 +79,9 @@ class RSolverHeat : public RSolverGeneric
 
         //! Check if solver has converged.
         bool hasConverged() const override;
+
+        //! Warn if natural convection was solved only once and its coefficient does not belong to the computed temperature.
+        void finishSteadyState(uint nExecutions) override;
 
         //! Second order elements are computed with their own shape functions.
         bool supportsSecondOrder() const override;
@@ -85,6 +103,10 @@ class RSolverHeat : public RSolverGeneric
         //! such result covers it - the surface borders no fluid, or no fluid heat
         //! solve has run yet.
         bool findFluidWall(unsigned int elementId, double &htc, double &htt) const;
+
+        //! Find mean of node temperatures of an element. Unlike element temperature it is known
+        //! also on surfaces without thickness, such as faces of volumes.
+        double findMeanTemperature(unsigned int elementId, const RRVector &temperature) const;
 
         //! Find temperature scale.
         double findTemperatureScale() const;
@@ -137,8 +159,8 @@ class RSolverHeat : public RSolverGeneric
         //! are they correlated from the values configured on the condition.
         bool getForcedConvection(const RElementGroup &elementGroup, unsigned int elementId, double &htc, double &htt);
 
-        //! Get natural convection BC values.
-        bool getNaturalConvection(const RElementGroup &elementGroup, unsigned int elementId, double &htc, double &htt);
+        //! Get natural convection BC values for the given node temperature.
+        bool getNaturalConvection(const RElementGroup &elementGroup, unsigned int elementId, const RRVector &temperature, double &htc, double &htt);
 
 };
 

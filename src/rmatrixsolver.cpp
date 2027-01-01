@@ -1,7 +1,19 @@
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <rbl_utils.h>
 
@@ -9,6 +21,25 @@
 
 namespace
 {
+
+//! GMRES inner iterations are never limited below this number.
+constexpr uint minLimitedInnerIterations = 10;
+//! Share of the physical memory which vectors of GMRES can take.
+constexpr double gmresMemoryShare = 0.25;
+
+//! Return size of the physical memory in bytes, zero if it is not known.
+double findPhysicalMemory()
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) ? double(status.ullTotalPhys) : 0.0;
+#else
+    const long nPages = sysconf(_SC_PHYS_PAGES);
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    return (nPages > 0 && pageSize > 0) ? double(nPages) * double(pageSize) : 0.0;
+#endif
+}
 
 struct SparseMatrixCache
 {
@@ -136,6 +167,38 @@ inline double multiplyRow(const SparseMatrixCache &matrix, uint row, const RRVec
     return value;
 }
 
+//! Return norm to which the residual is compared: the right hand side, or the
+//! initial residual if the right hand side is zero.
+//! The norm must not contain ||A||*||x||. It can be larger than the right hand side
+//! by many orders, and an unsolved system would look like a solved one.
+double findReferenceNorm(double rhsNorm, double initialResidualNorm)
+{
+    if (rhsNorm > 0.0)
+    {
+        return rhsNorm;
+    }
+    return (initialResidualNorm > 0.0) ? initialResidualNorm : 1.0;
+}
+
+//! Return true if the residual is as small as rounding errors of A*x allow.
+bool isRoundingError(double residualNorm, double matrixNorm, double solutionNorm)
+{
+    return (residualNorm <= std::numeric_limits<double>::epsilon() * matrixNorm * solutionNorm);
+}
+
+//! Return norm of b - A*x.
+double findResidualNorm(const SparseMatrixCache &matrix, const RRVector &b, const RRVector &x)
+{
+    double norm = 0.0;
+#pragma omp parallel for reduction(+:norm)
+    for (int64_t i=0;i<int64_t(b.getNRows());i++)
+    {
+        const double value = b[uint(i)] - multiplyRow(matrix,uint(i),x);
+        norm += value*value;
+    }
+    return std::sqrt(norm);
+}
+
 }
 
 void RMatrixSolver::_init(const RMatrixSolver *pMatrixSolver)
@@ -201,6 +264,8 @@ void RMatrixSolver::solve(const RSparseMatrix &A, const RRVector &b, RRVector &x
     y *= equationScale;
     x *= equationScale;
 
+    const double referenceNorm = findReferenceNorm(RRVector::euclideanNorm(y),(bn > 0.0) ? 0.0 : findResidualNorm(matrix,y,x));
+
     switch (this->matrixSolverConf.getType())
     {
         case RMatrixSolverConf::CG:
@@ -213,14 +278,47 @@ void RMatrixSolver::solve(const RSparseMatrix &A, const RRVector &b, RRVector &x
             throw RError(RError::Type::Application,R_ERROR_REF,"Unknown matrix solver type \'%d\'",this->matrixSolverConf.getType());
     }
 
-    x *= 1.0/equationScale;
-
     this->iterationInfo.printFooter();
+
+    if (!this->iterationInfo.hasConverged())
+    {
+        // GMRES improves the solution once more after its last error was found.
+        const double residualNorm = findResidualNorm(matrix,y,x);
+        const double error = residualNorm / referenceNorm;
+        const double convergenceValue = this->matrixSolverConf.getSolverCvgValue();
+
+        if (!std::isfinite(error))
+        {
+            RLogger::warning("Matrix solver diverged. Results are not valid.\n");
+        }
+        else if (error >= convergenceValue && !isRoundingError(residualNorm,An,RRVector::euclideanNorm(x)))
+        {
+            RLogger::warning("Matrix solver stopped with error %g above its convergence value %g. "
+                             "Results can be inaccurate, increase the number of its iterations.\n",
+                             error,convergenceValue);
+        }
+    }
+
+    x *= 1.0/equationScale;
 }
 
 void RMatrixSolver::disableConvergenceLogFile()
 {
     this->iterationInfo.setOutputFileName(QString());
+}
+
+uint RMatrixSolver::findNInnerIterations(uint nInnerIterations, uint nUnknowns, double memoryLimit)
+{
+    if (nUnknowns == 0 || !(memoryLimit > 0.0) || nInnerIterations <= minLimitedInnerIterations)
+    {
+        return nInnerIterations;
+    }
+    const double nFitting = memoryLimit / (2.0 * double(sizeof(double)) * double(nUnknowns));
+    if (nFitting >= double(nInnerIterations))
+    {
+        return nInnerIterations;
+    }
+    return std::max(uint(nFitting),minLimitedInnerIterations);
 }
 
 void RMatrixSolver::solveCG(const RSparseMatrix &A, const RRVector &b, RRVector &x, RMatrixPreconditioner &P)
@@ -247,20 +345,24 @@ void RMatrixSolver::solveCG(const RSparseMatrix &A, const RRVector &b, RRVector 
     double rn = 0.0;
     double An = matrix.norm;
     double bn = 0.0;
+    double referenceNorm = 1.0;
+    bool roundingError = false;
 
 #pragma omp parallel default(shared)
     {
         // Compute initial residual.
-#pragma omp for reduction(+:bn)
+#pragma omp for reduction(+:bn,rn)
         for (int64_t i=0;i<int64_t(m);i++)
         {
             r[uint(i)] = b[uint(i)] - multiplyRow(matrix,uint(i),x);
             bn += b[uint(i)]*b[uint(i)];
+            rn += r[uint(i)]*r[uint(i)];
         }
 #pragma omp barrier
 #pragma omp master
         {
             bn = std::sqrt(bn);
+            referenceNorm = findReferenceNorm(bn,std::sqrt(rn));
         }
 
         // Iterate and look for the solution
@@ -288,11 +390,7 @@ void RMatrixSolver::solveCG(const RSparseMatrix &A, const RRVector &b, RRVector 
             {
                 if (it > 0)
                 {
-                    if (std::abs(ro1) < RConstants::eps)
-                    {
-                        ro1 = (ro1 < 0.0) ? -RConstants::eps : RConstants::eps;
-                    }
-                    beta = ro0 / ro1;
+                    beta = (ro1 == 0.0) ? 0.0 : ro0 / ro1;
                 }
             }
 #pragma omp barrier
@@ -322,20 +420,9 @@ void RMatrixSolver::solveCG(const RSparseMatrix &A, const RRVector &b, RRVector 
 
 #pragma omp master
             {
-                if (dot > 0.0)
-                {
-                    dot = std::max(dot,RConstants::eps);
-                }
-                else if (dot < 0.0)
-                {
-                    dot = std::min(dot,-RConstants::eps);
-                }
-                else
-                {
-                    dot = RConstants::eps;
-                }
-
-                alpha = ro0 / dot;
+                // Both products scale with values of the matrix, so they must not be
+                // limited by a fixed number.
+                alpha = (dot == 0.0) ? 0.0 : ro0 / dot;
                 ro1 = ro0;
                 xn = 0.0;
                 rn = 0.0;
@@ -356,18 +443,14 @@ void RMatrixSolver::solveCG(const RSparseMatrix &A, const RRVector &b, RRVector 
                 xn = std::sqrt(xn);
                 rn = std::sqrt(rn);
 
-                double norm = An * xn + bn;
-                if (std::abs(norm) < RConstants::eps)
-                {
-                    norm = RConstants::eps;;
-                }
+                roundingError = isRoundingError(rn,An,xn);
 
-                this->iterationInfo.setError(rn / norm);
+                this->iterationInfo.setError(rn / referenceNorm);
                 this->iterationInfo.printIteration();
             }
 
 #pragma omp barrier
-            if (this->iterationInfo.hasConverged() || this->iterationInfo.hasDiverged())
+            if (roundingError || this->iterationInfo.hasConverged() || this->iterationInfo.hasDiverged())
             {
                 break;
             }
@@ -380,7 +463,12 @@ void RMatrixSolver::solveGMRES(const RSparseMatrix &A, const RRVector &b, RRVect
     uint mA = A.getNRows();
     const SparseMatrixCache &matrix = findSparseMatrixCache(A,false);
     uint nouter = this->matrixSolverConf.getNOuterIterations();
-    uint ninner = this->matrixSolverConf.getNInnerIterations();
+    uint ninner = RMatrixSolver::findNInnerIterations(this->matrixSolverConf.getNInnerIterations(),mA,gmresMemoryShare*findPhysicalMemory());
+    if (ninner < this->matrixSolverConf.getNInnerIterations())
+    {
+        RLogger::info("Number of inner iterations is reduced from %u to %u to fit into memory.\n",
+                      this->matrixSolverConf.getNInnerIterations(),ninner);
+    }
 
     RRVector ro(mA,0.0);
     RRVector w(mA,0.0);
@@ -388,12 +476,23 @@ void RMatrixSolver::solveGMRES(const RSparseMatrix &A, const RRVector &b, RRVect
     RRVector y(ninner,0.0);
     RRVector c(ninner,0.0);
     RRVector s(ninner,0.0);
-    RRMatrix v(ninner+1,mA,0.0);
-    RRMatrix z(ninner+1,mA,0.0);
+    // Krylov vectors are allocated when they are needed first. Most solutions end long
+    // before the last inner iteration.
+    std::vector<RRVector> v(ninner+1);
+    std::vector<RRVector> z(ninner);
+    v[0].resize(mA,0.0);
+    if (ninner > 0)
+    {
+        z[0].resize(mA,0.0);
+        v[1].resize(mA,0.0);
+    }
     RRMatrix h(ninner+1,ninner,0.0);
 
     double An = matrix.norm;
     double bn = RRVector::euclideanNorm(b);
+
+    double referenceNorm = 1.0;
+    bool roundingError = false;
 
     double beta = 0.0;
     double xn = 0.0;
@@ -433,16 +532,18 @@ void RMatrixSolver::solveGMRES(const RSparseMatrix &A, const RRVector &b, RRVect
                 beta = std::sqrt(beta);
 
                 // Check convergence
-                double norm = An * xn + bn;
-                if (std::fabs(norm) < RConstants::eps)
+                if (ito == 0)
                 {
-                    norm = RConstants::eps;
+                    referenceNorm = findReferenceNorm(bn,beta);
                 }
-                this->iterationInfo.setError(beta / norm);
+                roundingError = isRoundingError(beta,An,xn);
+
+                this->iterationInfo.setError(beta / referenceNorm);
                 this->iterationInfo.printIteration();
             }
 #pragma omp barrier
-            if (this->iterationInfo.hasConverged() || this->iterationInfo.hasDiverged())
+            if (roundingError || this->iterationInfo.hasConverged() || this->iterationInfo.hasDiverged()
+                || (ito > 0 && this->iterationInfo.hasStagnated()))
             {
                 break;
             }
@@ -463,6 +564,29 @@ void RMatrixSolver::solveGMRES(const RSparseMatrix &A, const RRVector &b, RRVect
             for (iti=0;iti<ninner;iti++)
             {
 #pragma omp barrier
+#pragma omp single
+                {
+                    if (z[iti].empty() || v[iti+1].empty())
+                    {
+                        try
+                        {
+                            z[iti].resize(mA,0.0);
+                            v[iti+1].resize(mA,0.0);
+                        }
+                        catch (const std::bad_alloc &)
+                        {
+                            // Restart with vectors which fit into memory. The first ones
+                            // are allocated in advance.
+                            z[iti] = RRVector();
+                            v[iti+1] = RRVector();
+                            ninner = iti;
+                        }
+                    }
+                }
+                if (iti >= ninner)
+                {
+                    break;
+                }
                 // Preconditioning
                 P.compute(v[iti],z[iti]);
 //                RLogger::warning("%u v %13g\n",iti,RRVector::norm(v[iti])-1.0);

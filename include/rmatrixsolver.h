@@ -41,6 +41,11 @@ class RMatrixSolver
         //! Disable convergence log file.
         void disableConvergenceLogFile();
 
+        //! Return number of GMRES inner iterations which fit into the memory limit in bytes.
+        //! Each needs two vectors with the size of the system. The number is never reduced
+        //! below 10. There is no limit if memoryLimit is zero.
+        static uint findNInnerIterations(uint nInnerIterations, uint nUnknowns, double memoryLimit);
+
     protected:
 
         //! ConjugateGradient solver.
