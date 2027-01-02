@@ -74,11 +74,16 @@
   `RFluidSetup::setInterfaceTracking()`:
   - the two fluids are found from materials of volumes, which say where each of them is at the
     beginning. Flow has to be transient and laminar, and surface tension is not included
+  - heat transfer in fluids and contaminant dispersion are refused with an error, as they would use the
+    material a volume had at the beginning
   - the interface moves in every pass. Density of an element is the mean of both fluids, viscosity
     the mean of their resistances `1/mu`, and weight is the one which pressure can balance, so layers at
     rest do not move
   - *Pressure (implicit)* follows the weight of both fluids above each point of the opening
-  - fluid which enters through an opening is the one which was there at the beginning
+  - fluid which enters through an opening is the one which was there at the beginning, or the one given
+    by the new boundary condition `R_BOUNDARY_CONDITION_VOLUME_FRACTION`, which can change in time
+  - the interface slides along walls with friction with the velocity the fluid has one element away,
+    see `findInterfaceVelocity()`. The flow itself does not slide
   - volume fraction of the denser fluid is stored on nodes as `R_VARIABLE_VOF` and recovered on restart.
     Its change is included in the convergence test and in the convergence file, and volumes of
     both fluids are logged

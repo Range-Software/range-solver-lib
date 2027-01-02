@@ -27,6 +27,14 @@ class RInterfaceModel
             const RBVector &computableElements;
             const std::vector<RElementShapeDerivation *> &shapeDerivations;
             const RSolverCartesianVector<RRVector> &nodeVelocity;
+            //! Velocity which carries the interface where it differs from velocity of the flow,
+            //! as on walls along which the interface slides. It must not cross the walls.
+            const RSolverCartesianVector<RRVector> *pNodeInterfaceVelocity = nullptr;
+
+            const RSolverCartesianVector<RRVector> &getNodeInterfaceVelocity() const
+            {
+                return this->pNodeInterfaceVelocity ? *this->pNodeInterfaceVelocity : this->nodeVelocity;
+            }
         } Flow;
 
         //! Default half thickness of the interface relative to the element size.

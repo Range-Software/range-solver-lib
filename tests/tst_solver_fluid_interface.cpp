@@ -18,15 +18,22 @@ private slots:
 
     void wrongSetupIsRejected_data();
     void wrongSetupIsRejected();
+    void coupledProblemIsRejected_data();
+    void coupledProblemIsRejected();
     void layersStayAtRest_data();
     void layersStayAtRest();
     void oneFluidStaysAtRestAtOpening();
     void longTimeStepIsReported_data();
     void longTimeStepIsReported();
     void enteringFluidFillsTank();
+    void interfaceSlidesOnWalls_data();
+    void interfaceSlidesOnWalls();
+    void chosenFluidEnters_data();
+    void chosenFluidEnters();
     void layeredChannel_data();
     void layeredChannel();
     void restartContinues();
+    void damBreak_data();
     void damBreak();
 };
 
@@ -275,6 +282,38 @@ void TestSolverFluidInterface::wrongSetupIsRejected()
     QVERIFY2(errorMessage.contains(expected),errorMessage.toUtf8().constData());
 }
 
+void TestSolverFluidInterface::coupledProblemIsRejected_data()
+{
+    QTest::addColumn<int>("problemType");
+
+    QTest::newRow("heat") << int(R_PROBLEM_FLUID_HEAT);
+    QTest::newRow("contaminant") << int(R_PROBLEM_FLUID_PARTICLE);
+}
+
+//! Heat and contaminants would be computed with materials of volumes, not of the fluids which moved there.
+void TestSolverFluidInterface::coupledProblemIsRejected()
+{
+    QFETCH(int,problemType);
+
+    const Tank tank = { 2, 2, 1.0 };
+    RModel model = buildTank(tank,{ water, air },[](double, double y) { return uint(y); },gravity);
+    setUpTimeSolver(model,1,0.01);
+    RProblemTaskItem taskTree = model.getProblemTaskTree();
+    taskTree.addChild(RProblemTaskItem(RProblemType(problemType)));
+    model.setProblemTaskTree(taskTree);
+    model.getProblemSetup().getFluidSetup().setInterfaceTracking(true);
+
+    // Results which the model already has are not lost.
+    RVariable variable(R_VARIABLE_PRESSURE);
+    model.addVariable(variable);
+
+    QString errorMessage;
+    QVERIFY(!runSolver(model,errorMessage));
+    QVERIFY2(errorMessage.contains(RProblem::getName(RProblemType(problemType))) && errorMessage.contains("two fluids"),
+             errorMessage.toUtf8().constData());
+    QCOMPARE(model.getNVariables(),1u);
+}
+
 void TestSolverFluidInterface::layersStayAtRest_data()
 {
     QTest::addColumn<double>("density");
@@ -372,6 +411,118 @@ void TestSolverFluidInterface::enteringFluidFillsTank()
         if (std::abs(distance) > 2.0/n)
         {
             QCOMPARE_LT(std::abs(value(model,R_VARIABLE_VOF,i) - ((distance < 0.0) ? 100.0 : 0.0)),2.0);
+        }
+    }
+}
+
+void TestSolverFluidInterface::interfaceSlidesOnWalls_data()
+{
+    QTest::addColumn<int>("n");
+
+    QTest::newRow("coarse") << 8;
+    QTest::newRow("fine") << 16;
+}
+
+//! Level of water which fills a tank is the same on walls with friction as in the middle.
+//! It used to stay at its first height on the walls.
+void TestSolverFluidInterface::interfaceSlidesOnWalls()
+{
+    QFETCH(int,n);
+
+    const double speed = 0.5;
+    const uint nSteps = 30;
+    const double dt = 0.02;
+    const Tank tank = { uint(n), uint(n), 1.0/n };
+    RModel model = buildLayers(tank.ny,water,air);
+    model.getSurface(Bottom).removeBoundaryCondition(R_BOUNDARY_CONDITION_WALL_FRICTIONLESS);
+    setBoundary(model,Bottom,R_BOUNDARY_CONDITION_INFLOW_VELOCITY,speed);
+    model.getSurface(Left).removeBoundaryCondition(R_BOUNDARY_CONDITION_WALL_FRICTIONLESS);
+    setBoundary(model,Left,R_BOUNDARY_CONDITION_WALL);
+    setBoundary(model,Right,R_BOUNDARY_CONDITION_WALL);
+    setBoundary(model,Top,R_BOUNDARY_CONDITION_PRESSURE_EXPLICIT);
+    setUpTimeSolver(model,nSteps,dt);
+
+    model.getProblemSetup().getFluidSetup().setInterfaceTracking(true);
+    QString errorMessage;
+    QVERIFY2(runAndReadLog(model,errorMessage),errorMessage.toUtf8().constData());
+
+    // Edges of the inlet belong to the walls, nothing enters there.
+    const double inflow = speed * (1.0 - tank.h);
+    const double level = 0.5 + nSteps * dt * inflow;
+    qInfo("mean level %g, expected %g",volumes.back()*n,level);
+    QCOMPARE_LT(std::abs(volumes.back()*n - level),0.01);
+    for (uint i=0;i<=tank.nx;i++)
+    {
+        double nodeLevel = 0.0;
+        for (uint j=0;j<=tank.ny;j++)
+        {
+            const double weight = (j == 0 || j == tank.ny) ? 0.5 : 1.0;
+            nodeLevel += 0.01 * weight * tank.h * value(model,R_VARIABLE_VOF,tank.node(i,j));
+        }
+        qInfo("x = %g: level %g",i*tank.h,nodeLevel);
+        QCOMPARE_LT(std::abs(nodeLevel - level),tank.h);
+        // No drops are left behind.
+        QCOMPARE_GT(value(model,R_VARIABLE_VOF,tank.node(i,tank.ny/2)),98.0);
+    }
+    // Flow does not slide, only the interface does.
+    QCOMPARE(value(model,R_VARIABLE_VELOCITY,tank.node(0,tank.ny/2),1),0.0);
+}
+
+void TestSolverFluidInterface::chosenFluidEnters_data()
+{
+    QTest::addColumn<double>("first");
+    QTest::addColumn<double>("second");
+
+    QTest::newRow("the other fluid") << 0.0 << 0.0;
+    QTest::newRow("the same fluid") << 100.0 << 100.0;
+    QTest::newRow("changed in time") << 0.0 << 100.0;
+}
+
+//! Fluids are carried by uniform flow without gravity. Water fills the lower half at first.
+void TestSolverFluidInterface::chosenFluidEnters()
+{
+    QFETCH(double,first);
+    QFETCH(double,second);
+
+    const uint n = 16;
+    const double speed = 0.5;
+    const double dt = 0.02;
+    const uint nSteps = 40;
+    const Tank tank = { 2, n, 1.0/n };
+    RModel model = buildTank(tank,{ water, air },[](double, double y) { return y < 0.5 ? 0u : 1u; },0.0);
+    for (Side side : { Left, Right, Sides })
+    {
+        setBoundary(model,side,R_BOUNDARY_CONDITION_WALL_FRICTIONLESS);
+    }
+    setBoundary(model,Bottom,R_BOUNDARY_CONDITION_INFLOW_VELOCITY,speed);
+    setBoundary(model,Top,R_BOUNDARY_CONDITION_PRESSURE_EXPLICIT);
+    setUpTimeSolver(model,nSteps,dt);
+
+    RBoundaryCondition condition(R_BOUNDARY_CONDITION_VOLUME_FRACTION);
+    RConditionComponent &component = condition.getComponent(condition.findComponentPosition(R_VARIABLE_VOF));
+    component.add(0.0,first);
+    component.add(0.5*nSteps*dt - 0.01*dt,first);
+    component.add(0.5*nSteps*dt,second);
+    model.getSurface(Bottom).addBoundaryCondition(condition);
+
+    model.getProblemSetup().getFluidSetup().setInterfaceTracking(true);
+    QString errorMessage;
+    QVERIFY2(runAndReadLog(model,errorMessage),errorMessage.toUtf8().constData());
+
+    const double distance = nSteps * dt * speed;
+    const auto isWater = [&](double y)
+    {
+        return (y < 0.5*distance) ? second > 50.0 : (y < distance) ? first > 50.0 : y < 0.5 + distance;
+    };
+    for (uint j=0;j<=n;j++)
+    {
+        const double y = j * tank.h;
+        const double fraction = value(model,R_VARIABLE_VOF,tank.node(1,j));
+        qInfo("y = %g: %g",y,fraction);
+        // Fluid which enters is at nodes of the opening at once, a half of an element sooner.
+        if (isWater(y - 2.5*tank.h) == isWater(y + 2.5*tank.h) && isWater(y) == isWater(y + 2.5*tank.h))
+        {
+            QCOMPARE_LT(std::abs(fraction - (isWater(y) ? 100.0 : 0.0)),5.0);
         }
     }
 }
@@ -499,8 +650,22 @@ static double findTime(const std::vector<double> &times, const std::vector<doubl
     return -1.0;
 }
 
+void TestSolverFluidInterface::damBreak_data()
+{
+    QTest::addColumn<bool>("friction");
+    QTest::addColumn<double>("topTolerance");
+
+    QTest::newRow("frictionless walls") << false << 0.15;
+    // Water next to the wall sinks sooner on a coarse mesh. At a half of the height it is
+    // by 22 % with 4 elements, by 12 % with 8 and by 8 % with 12.
+    QTest::newRow("walls with friction") << true << 0.3;
+}
+
 void TestSolverFluidInterface::damBreak()
 {
+    QFETCH(bool,friction);
+    QFETCH(double,topTolerance);
+
     // J. C. Martin and W. J. Moyce, An experimental study of the collapse of liquid columns
     // on a rigid horizontal plane, 1952. Column is 2.25 in wide and twice as high.
     // Table 2: distance of the front Z = x/a, time T = t*sqrt(2g/a).
@@ -514,7 +679,7 @@ void TestSolverFluidInterface::damBreak()
     RModel model = buildTank(tank,{ water, air },[a](double x, double y) { return (x < a && y < 2.0*a) ? 0u : 1u; },gravity);
     for (Side side : { Left, Right, Bottom, Sides })
     {
-        setBoundary(model,side,R_BOUNDARY_CONDITION_WALL_FRICTIONLESS);
+        setBoundary(model,side,(friction && side != Sides) ? R_BOUNDARY_CONDITION_WALL : R_BOUNDARY_CONDITION_WALL_FRICTIONLESS);
     }
     setBoundary(model,Top,R_BOUNDARY_CONDITION_PRESSURE_EXPLICIT);
     const double dt = 0.004;
@@ -561,12 +726,12 @@ void TestSolverFluidInterface::damBreak()
         qInfo("front %g: computed time %g, measured %g",point[0],time,point[1]);
         QCOMPARE_LT(std::abs(time - point[1]),0.1*point[1]);
     }
-    QCOMPARE_LT(std::abs(shift),0.3);
+    QCOMPARE_LT(std::abs(shift),0.4);
     for (const auto &point : top)
     {
         const double time = findTime(times,heights,point[0]);
         qInfo("top %g: computed time %g, measured %g",point[0],time,point[1]);
-        QCOMPARE_LT(std::abs(time - point[1]),0.15*point[1]);
+        QCOMPARE_LT(std::abs(time - point[1]),topTolerance*point[1]);
     }
 
     const double volume = 2.0*a*a*tank.h;

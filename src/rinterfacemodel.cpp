@@ -116,12 +116,13 @@ void RInterfaceModel::solve(const Flow &flow, double timeStepSize, const RBVecto
 
     // The interface is sharpened as fast as the flow can smear it. Nothing moves in
     // a fluid at rest.
+    const RSolverCartesianVector<RRVector> &velocity = flow.getNodeInterfaceVelocity();
     double maxSpeed = 0.0;
     for (const Tetrahedron &t : this->tetrahedra)
     {
         for (uint n : t.nodes)
         {
-            maxSpeed = std::max(maxSpeed,RR3Vector(flow.nodeVelocity.x[n],flow.nodeVelocity.y[n],flow.nodeVelocity.z[n]).length());
+            maxSpeed = std::max(maxSpeed,RR3Vector(velocity.x[n],velocity.y[n],velocity.z[n]).length());
         }
     }
     const double sharpening = maxSpeed * dt;
@@ -265,6 +266,7 @@ double RInterfaceModel::buildAdvection(const Flow &flow)
     {
         edge.k12 = edge.k21 = 0.0;
     }
+    const RSolverCartesianVector<RRVector> &velocity = flow.getNodeInterfaceVelocity();
 
     for (const Tetrahedron &t : this->tetrahedra)
     {
@@ -272,9 +274,9 @@ double RInterfaceModel::buildAdvection(const Flow &flow)
         double sum[3] = { 0.0, 0.0, 0.0 };
         for (uint m=0;m<4;m++)
         {
-            v[m][0] = flow.nodeVelocity.x[t.nodes[m]];
-            v[m][1] = flow.nodeVelocity.y[t.nodes[m]];
-            v[m][2] = flow.nodeVelocity.z[t.nodes[m]];
+            v[m][0] = velocity.x[t.nodes[m]];
+            v[m][1] = velocity.y[t.nodes[m]];
+            v[m][2] = velocity.z[t.nodes[m]];
             for (uint k=0;k<3;k++)
             {
                 sum[k] += v[m][k];

@@ -1996,7 +1996,8 @@ void RSolverFluid::initializeInterface()
 
     this->interfaceModel.meshChanged();
     this->interfaceModel.initialize({ *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity },elementFraction);
-    this->nodeInflowFraction = this->interfaceModel.getNodeFraction();
+    this->nodeInitialFraction = this->interfaceModel.getNodeFraction();
+    this->findSlidingNodes();
 
     // A restarted analysis and a changed mesh continue from the results.
     if (!this->firstRun && this->pModel->findVariable(R_VARIABLE_VOF) != RConstants::eod)
@@ -2036,11 +2037,187 @@ void RSolverFluid::checkInterfaceTimeStep()
     }
 }
 
-void RSolverFluid::findInflowNodes(RBVector &inflowNodes) const
+void RSolverFluid::findSlidingNodes()
+{
+    const uint nn = this->pModel->getNNodes();
+    this->slidingNodes.clear();
+
+    RBVector fluidNodes(nn,false);
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (this->computableElements[i] && R_ELEMENT_TYPE_IS_VOLUME(rElement.getType()))
+        {
+            for (uint j=0;j<rElement.size();j++)
+            {
+                fluidNodes[rElement.getNodeId(j)] = true;
+            }
+        }
+    }
+
+    std::vector<uint> positions(nn,RConstants::eod);
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        if (!rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL))
+        {
+            continue;
+        }
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const RElement &rElement = this->pModel->getElement(rSurface.get(j));
+            for (uint k=0;k<rElement.size();k++)
+            {
+                const uint nodeID = rElement.getNodeId(k);
+                if (fluidNodes[nodeID] && positions[nodeID] == RConstants::eod)
+                {
+                    positions[nodeID] = uint(this->slidingNodes.size());
+                    this->slidingNodes.push_back(nodeID);
+                }
+            }
+        }
+    }
+
+    // Normals are kept perpendicular to each other. Faces of a curved wall differ
+    // less than what makes a new direction.
+    const double minDirectionChange = 0.5;
+    this->slidingNodeNWalls.assign(this->slidingNodes.size(),0);
+    this->slidingNodeNormals.assign(this->slidingNodes.size(),{});
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        if (!rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL) &&
+            !rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL_FRICTIONLESS))
+        {
+            continue;
+        }
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const RElement &rElement = this->pModel->getElement(rSurface.get(j));
+            RR3Vector elementNormal;
+            rElement.findNormal(this->pModel->getNodes(),elementNormal[0],elementNormal[1],elementNormal[2]);
+            for (uint k=0;k<rElement.size();k++)
+            {
+                const uint position = positions[rElement.getNodeId(k)];
+                if (position == RConstants::eod || this->slidingNodeNWalls[position] == 3)
+                {
+                    continue;
+                }
+                RR3Vector normal(elementNormal);
+                for (uint l=0;l<this->slidingNodeNWalls[position];l++)
+                {
+                    const RR3Vector &other = this->slidingNodeNormals[position][l];
+                    const double share = normal[0]*other[0] + normal[1]*other[1] + normal[2]*other[2];
+                    for (uint m=0;m<3;m++)
+                    {
+                        normal[m] -= share * other[m];
+                    }
+                }
+                const double length = normal.length();
+                if (length > minDirectionChange)
+                {
+                    normal *= 1.0 / length;
+                    this->slidingNodeNormals[position][this->slidingNodeNWalls[position]++] = normal;
+                }
+            }
+        }
+    }
+}
+
+void RSolverFluid::findInterfaceVelocity(RSolverCartesianVector<RRVector> &velocity) const
+{
+    velocity = this->nodeVelocity;
+    if (this->slidingNodes.empty())
+    {
+        return;
+    }
+
+    const uint nn = this->pModel->getNNodes();
+    std::vector<uint> positions(nn,RConstants::eod);
+    for (uint i=0;i<this->slidingNodes.size();i++)
+    {
+        positions[this->slidingNodes[i]] = i;
+    }
+
+    // A node in a corner may have only other nodes of walls around. It takes velocity
+    // from them in the next round.
+    std::vector<uint> waiting(this->slidingNodes);
+    while (!waiting.empty())
+    {
+        std::vector<RR3Vector> sum(this->slidingNodes.size(),RR3Vector(0.0,0.0,0.0));
+        std::vector<uint> count(this->slidingNodes.size(),0);
+        for (uint i=0;i<this->pModel->getNElements();i++)
+        {
+            const RElement &rElement = this->pModel->getElement(i);
+            if (!this->computableElements[i] || !R_ELEMENT_TYPE_IS_VOLUME(rElement.getType()))
+            {
+                continue;
+            }
+            for (uint j=0;j<rElement.size();j++)
+            {
+                const uint position = positions[rElement.getNodeId(j)];
+                if (position == RConstants::eod)
+                {
+                    continue;
+                }
+                for (uint k=0;k<rElement.size();k++)
+                {
+                    const uint nodeID = rElement.getNodeId(k);
+                    if (positions[nodeID] == RConstants::eod)
+                    {
+                        sum[position][0] += velocity.x[nodeID];
+                        sum[position][1] += velocity.y[nodeID];
+                        sum[position][2] += velocity.z[nodeID];
+                        count[position]++;
+                    }
+                }
+            }
+        }
+
+        std::vector<uint> remaining;
+        std::vector<uint> found;
+        for (uint nodeID : waiting)
+        {
+            const uint position = positions[nodeID];
+            if (count[position] == 0)
+            {
+                remaining.push_back(nodeID);
+                continue;
+            }
+            RR3Vector v(sum[position]);
+            v *= 1.0 / double(count[position]);
+            for (uint i=0;i<this->slidingNodeNWalls[position];i++)
+            {
+                const RR3Vector &normal = this->slidingNodeNormals[position][i];
+                const double share = v[0]*normal[0] + v[1]*normal[1] + v[2]*normal[2];
+                for (uint j=0;j<3;j++)
+                {
+                    v[j] -= share * normal[j];
+                }
+            }
+            velocity.x[nodeID] = v[0];
+            velocity.y[nodeID] = v[1];
+            velocity.z[nodeID] = v[2];
+            found.push_back(nodeID);
+        }
+        if (found.empty())
+        {
+            break;
+        }
+        for (uint nodeID : found)
+        {
+            positions[nodeID] = RConstants::eod;
+        }
+        waiting.swap(remaining);
+    }
+}
+
+void RSolverFluid::findInflowNodes(const RSolverCartesianVector<RRVector> &velocity, RBVector &inflowNodes, RRVector &inflowFraction) const
 {
     const uint nn = this->pModel->getNNodes();
     inflowNodes.resize(nn);
     inflowNodes.fill(false);
+    inflowFraction = this->nodeInitialFraction;
 
     // Inward flow through the part of an opening which belongs to a node.
     std::vector<double> flowRate(nn,0.0);
@@ -2054,6 +2231,18 @@ void RSolverFluid::findInflowNodes(RBVector &inflowNodes) const
         if (!inflow && !opening)
         {
             continue;
+        }
+        double fraction = 0.0;
+        bool fractionSet = false;
+        if (rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_VOLUME_FRACTION))
+        {
+            const RBoundaryCondition &bc = rSurface.getBoundaryCondition(R_BOUNDARY_CONDITION_VOLUME_FRACTION);
+            const uint position = bc.findComponentPosition(R_VARIABLE_VOF);
+            if (position != RConstants::eod)
+            {
+                fraction = std::clamp(0.01 * bc.getComponent(position).get(this->pModel->getTimeSolver().getCurrentTime()),0.0,1.0);
+                fractionSet = true;
+            }
         }
         for (uint j=0;j<rSurface.size();j++)
         {
@@ -2069,9 +2258,13 @@ void RSolverFluid::findInflowNodes(RBVector &inflowNodes) const
             for (uint k=0;k<rElement.size();k++)
             {
                 const uint nodeID = rElement.getNodeId(k);
-                flowRate[nodeID] += area * (this->nodeVelocity.x[nodeID] * normal[0] +
-                                            this->nodeVelocity.y[nodeID] * normal[1] +
-                                            this->nodeVelocity.z[nodeID] * normal[2]);
+                flowRate[nodeID] += area * (velocity.x[nodeID] * normal[0] +
+                                            velocity.y[nodeID] * normal[1] +
+                                            velocity.z[nodeID] * normal[2]);
+                if (fractionSet)
+                {
+                    inflowFraction[nodeID] = fraction;
+                }
             }
         }
     }
@@ -2100,11 +2293,15 @@ void RSolverFluid::moveInterface()
         this->checkInterfaceTimeStep();
     }
 
-    RBVector inflowNodes;
-    this->findInflowNodes(inflowNodes);
+    RSolverCartesianVector<RRVector> interfaceVelocity;
+    this->findInterfaceVelocity(interfaceVelocity);
 
-    const RInterfaceModel::Flow flow = { *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity };
-    this->interfaceModel.solve(flow,rTimeSolver.getCurrentTimeStepSize(),inflowNodes,this->nodeInflowFraction);
+    RBVector inflowNodes;
+    RRVector inflowFraction;
+    this->findInflowNodes(interfaceVelocity,inflowNodes,inflowFraction);
+
+    const RInterfaceModel::Flow flow = { *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity, &interfaceVelocity };
+    this->interfaceModel.solve(flow,rTimeSolver.getCurrentTimeStepSize(),inflowNodes,inflowFraction);
 
     const double volumeScale = std::pow(this->scales.getMetre(),3);
     double totalVolume = 0.0;

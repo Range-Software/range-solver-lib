@@ -160,8 +160,14 @@ class RSolverFluid : public RSolverGeneric
         //! Volumes which materials of the denser and of the lighter fluid are taken from.
         uint fluidVolumes[2];
         //! Volume fraction of the denser fluid at the beginning of the analysis. Fluid
-        //! which enters is the one which was there.
-        RRVector nodeInflowFraction;
+        //! which enters is the one which was there, unless a boundary condition gives another.
+        RRVector nodeInitialFraction;
+        //! Nodes of walls with friction.
+        std::vector<uint> slidingNodes;
+        //! Number of walls of different directions which meet in each of them, with friction
+        //! or without, and their normals. Three leave no direction to slide in.
+        std::vector<uint> slidingNodeNWalls;
+        std::vector<std::array<RR3Vector,3>> slidingNodeNormals;
         //! Time step for which the interface was moved.
         uint interfaceTimeStep;
         //! Gravity before mixFluids() changes it in elements with both fluids.
@@ -284,8 +290,16 @@ class RSolverFluid : public RSolverGeneric
         //! Warn once if the time step is too long for the interface.
         void checkInterfaceTimeStep();
 
-        //! Find nodes of openings where fluid enters.
-        void findInflowNodes(RBVector &inflowNodes) const;
+        //! Find slidingNodes and normals of their walls.
+        void findSlidingNodes();
+
+        //! Find velocity which carries the interface. It is the velocity of the flow, except on
+        //! walls with friction. Fluid does not move there and the interface would never leave
+        //! its place, so it slides with the velocity the fluid has one element away.
+        void findInterfaceVelocity(RSolverCartesianVector<RRVector> &velocity) const;
+
+        //! Find nodes of openings where fluid enters, and volume fraction of the denser fluid in it.
+        void findInflowNodes(const RSolverCartesianVector<RRVector> &velocity, RBVector &inflowNodes, RRVector &inflowFraction) const;
 
         //! Mix density and viscosity of elements by volume fractions of fluids and find
         //! their weight.

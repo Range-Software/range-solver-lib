@@ -18,6 +18,8 @@
 
 void RSolver::_init()
 {
+    this->checkProblemTypes();
+
     this->sharedData.addData("element-temperature",RRVector(this->pModel->getNElements(),RVariable::getInitValue(R_VARIABLE_TEMPERATURE)));
     RProblemTypeMask problemTypeMask = this->pModel->getProblemTaskTree().getProblemTypeMask();
 
@@ -155,6 +157,24 @@ void RSolver::run()
         timeSolver.setComputedTime(0.0);
         timeSolver.setTimes(RTimeSolver::findTimesVector(1, 0.0, 0.0));
         this->runSteadyState();
+    }
+}
+
+void RSolver::checkProblemTypes() const
+{
+    if (!this->pModel->getProblemSetup().getFluidSetup().getInterfaceTracking())
+    {
+        return;
+    }
+    const RProblemTypeMask problemTypeMask = this->pModel->getProblemTaskTree().getProblemTypeMask();
+    for (RProblemType problemType : { R_PROBLEM_FLUID_HEAT, R_PROBLEM_FLUID_PARTICLE })
+    {
+        if (problemTypeMask & problemType)
+        {
+            throw RError(RError::Type::Application,R_ERROR_REF,
+                         "Problem type \'%s\' can not be solved when interface of two fluids is tracked.",
+                         RProblem::getName(problemType).toUtf8().constData());
+        }
     }
 }
 

@@ -50,6 +50,10 @@ class RSolver
 
     protected:
 
+        //! Throw an error if the problem types can not be solved with the model settings.
+        //! Heat and contaminants take material of a volume, which does not follow moving fluids.
+        void checkProblemTypes() const;
+
         //! Run a steady-state analysis.
         void runSteadyState();
 
