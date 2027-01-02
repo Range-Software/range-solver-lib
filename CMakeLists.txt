@@ -3,6 +3,7 @@ qt_add_library(range-solver-lib
     STATIC
         src/rconvection.cpp
         src/reigenvaluesolver.cpp
+        src/rinterfacemodel.cpp
         src/rhemicube.cpp
         src/rhemicubepixel.cpp
         src/rhemicubesector.cpp
@@ -34,6 +35,7 @@ qt_add_library(range-solver-lib
 
         include/rconvection.h
         include/reigenvaluesolver.h
+        include/rinterfacemodel.h
         include/rhemicube.h
         include/rhemicubepixel.h
         include/rhemicubesector.h

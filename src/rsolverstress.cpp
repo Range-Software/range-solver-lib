@@ -31,6 +31,18 @@ RRMatrix findSurfaceRotation(const RRMatrix &Rt)
     return R;
 }
 
+//! Return von Mises stress of normal stresses only.
+//! Differences are squared, so the sum can not be negative. Expanded to squares and
+//! products it can end below zero by a rounding error if the stresses are equal, and
+//! its square root is not a number.
+double findNormalStressInvariant(double sx, double sy, double sz)
+{
+    const double dxy = sx - sy;
+    const double dyz = sy - sz;
+    const double dzx = sz - sx;
+    return std::sqrt(0.5 * (dxy*dxy + dyz*dyz + dzx*dzx));
+}
+
 }
 
 RSolverStress::RSolverStress(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData, bool modalAnalysis)
@@ -1970,7 +1982,7 @@ void RSolverStress::process()
                     fe[n] -= feThermal[n];
                 }
 
-                double QeN = std::sqrt(Qe[0]*Qe[0] + Qe[1]*Qe[1] + Qe[2]*Qe[2] - (Qe[0]*Qe[1] + Qe[1]*Qe[2] + Qe[2]*Qe[0]));
+                double QeN = findNormalStressInvariant(Qe[0],Qe[1],Qe[2]);
                 double QeS = std::sqrt(3.0 * (Qe[3]*Qe[3] + Qe[4]*Qe[4] + Qe[5]*Qe[5]));
                 // Von Mises combines the normal and the shear invariant in
                 // quadrature, not by adding them.
@@ -2067,7 +2079,7 @@ void RSolverStress::process()
                 }
                 this->nodeStress[n][i] = Q[n];
             }
-            const double QN = std::sqrt(std::max(0.0,Q[0]*Q[0] + Q[1]*Q[1] + Q[2]*Q[2] - (Q[0]*Q[1] + Q[1]*Q[2] + Q[2]*Q[0])));
+            const double QN = findNormalStressInvariant(Q[0],Q[1],Q[2]);
             const double QS = std::sqrt(3.0 * (Q[3]*Q[3] + Q[4]*Q[4] + Q[5]*Q[5]));
             this->nodeNormalStress[i] = QN;
             this->nodeShearStress[i] = QS;

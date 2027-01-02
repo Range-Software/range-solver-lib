@@ -18,14 +18,18 @@ set(range_solver_lib_tests
     tst_solver_magnetostatics
     tst_solver_heat_coupling
     tst_solver_fluid_heat
+    tst_solver_fluid_interface
     tst_solver_fluid_particle
     tst_solver_fluid_k_epsilon
+    tst_solver_fluid_laminar
     tst_solver_fluid_turbulence
     tst_solver_potential
     tst_solver_radiation
     tst_solver_convection
     tst_turbulent_mixing
+    tst_interface_model
     tst_solver_second_order
+    tst_solver_element_types
     tst_eigen_value_solver
 )
 

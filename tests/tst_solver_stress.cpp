@@ -586,6 +586,7 @@ private slots:
     void modalStripAxialFrequency();
     void heatedBarExpandsFreely();
     void heatedClampedBarIsCompressed();
+    void hydrostaticStressHasNoVonMisesStress();
     void heatedStripExpandsInPlaneStrain();
     void heatedTrussExpandsFreely();
     void supportReactionsBalanceTipForce();
@@ -728,6 +729,40 @@ void TestSolverStress::heatedClampedBarIsCompressed()
     double expectedReaction = thermalStress * barArea;
     QVERIFY2(std::fabs(reaction-expectedReaction) < 0.01*std::fabs(expectedReaction),
              qPrintable(QString("Axial reaction = %1 N, expected %2 N").arg(reaction).arg(expectedReaction)));
+}
+
+//! Stress of the heated bar held in all directions is the same in all of them.
+//! Von Mises and normal stress are then zero within rounding errors. They must be
+//! numbers in every element, not a square root of a negative rounding error.
+void TestSolverStress::hydrostaticStressHasNoVonMisesStress()
+{
+    RModel model = buildBar(0.0);
+    model.setProblemTaskTree(RProblemTaskItem(R_PROBLEM_STRESS));
+    heatEntity(model.getVolume(0),0.0);
+
+    RBoundaryCondition axialBc(R_BOUNDARY_CONDITION_DISPLACEMENT);
+    axialBc.getComponent(axialBc.findComponentPosition(R_VARIABLE_DISPLACEMENT_X)).add(0.0,0.0);
+    axialBc.getComponent(axialBc.findComponentPosition(R_VARIABLE_DISPLACEMENT_Y)).add(0.0,0.0);
+    axialBc.getComponent(axialBc.findComponentPosition(R_VARIABLE_DISPLACEMENT_Z)).add(0.0,0.0);
+    model.getPoint(1).addBoundaryCondition(axialBc);
+
+    QString solverError;
+    QVERIFY2(runSolver(model,solverError),qPrintable(solverError));
+
+    const double thermalStress = elasticityModulus * heatedExpansion * heatedTemperatureRise;
+
+    const RVolume &volume = model.getVolume(0);
+    for (uint j=0;j<volume.size();j++)
+    {
+        uint e = volume.get(j);
+        for (RVariableType type : {R_VARIABLE_STRESS_VON_MISES,R_VARIABLE_STRESS_NORMAL})
+        {
+            // The comparison is false also for a value which is not a number.
+            double s = elementValue(model,type,e);
+            QVERIFY2(std::fabs(s) < 1.0e-6*thermalStress,
+                     qPrintable(QString("Element %1: %2 = %3 Pa, expected 0 Pa").arg(e).arg(RVariable::getName(type)).arg(s)));
+        }
+    }
 }
 
 //! A strip of surface elements is plane strain. Held across its width and

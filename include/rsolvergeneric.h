@@ -274,6 +274,10 @@ class RSolverGeneric
         //! Find computable elements based on assigned material properties or has boundary condition assigned.
         virtual void findComputableElements(RProblemType problemType);
 
+        //! Throw an error if there is a computable volume element without shape functions.
+        //! It would add nothing to the system of equations and results would be wrong.
+        void checkElementTypes() const;
+
         //! Find includable elements (not computed in coefficient matrix) - all points are computable.
         void findIncludableElements();
 

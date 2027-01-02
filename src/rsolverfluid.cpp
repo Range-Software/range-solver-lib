@@ -198,6 +198,12 @@ static const double criticalReynoldsNumber = 2300.0;
 // rest read 2.5 per cent out, which was the difference and not the matrix.
 const double RSolverFluid::differenceStep = 1.0e-5;
 
+const double RSolverFluid::pseudoCourantNumber = 5.0;
+
+const double RSolverFluid::maxInterfaceChange = 1.0e-3;
+
+const double RSolverFluid::maxInterfaceStepRatio = 0.3;
+
 const double RSolverFluid::minRelaxation = 0.1;
 const double RSolverFluid::relaxationCutFactor = 0.5;
 const double RSolverFluid::relaxationGrowFactor = 1.25;
@@ -214,7 +220,6 @@ static const double wallLawB = 5.0;
 RSolverFluid::RSolverFluid(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
     , streamVelocity(1.0)
-    , invStreamVelocity(1.0)
     , turbulent(false)
     , cvgV(0.0)
     , cvgP(0.0)
@@ -223,7 +228,13 @@ RSolverFluid::RSolverFluid(RModel *pModel, const QString &modelFileName, const Q
     , residual(0.0)
     , residualFirst(0.0)
     , previousResidual(0.0)
+    , residualMax(0.0)
+    , pseudoTimeDamping(0.0)
     , relaxation(1.0)
+    , fluidVolumes{0,0}
+    , interfaceTimeStep(RConstants::eod)
+    , fluidVolume{0.0,0.0}
+    , longInterfaceStepReported(false)
     , jacobianVerified(false)
     , freezeStabilization(false)
     , lostFlowReported(false)
@@ -272,6 +283,11 @@ bool RSolverFluid::hasConverged() const
     if (this->usesKEpsilonModel() &&
         (this->kEpsilonModel.getEnergyConvergence() >= this->taskCvgValue ||
          this->kEpsilonModel.getDissipationConvergence() >= this->taskCvgValue))
+    {
+        return false;
+    }
+
+    if (this->tracksInterface() && this->interfaceModel.getConvergence() >= RSolverFluid::maxInterfaceChange)
     {
         return false;
     }
@@ -352,6 +368,12 @@ void RSolverFluid::checkReynoldsNumber()
 void RSolverFluid::finishTask()
 {
     this->checkReynoldsNumber();
+
+    if (this->tracksInterface())
+    {
+        RLogger::info("Denser fluid:  % -13g [m^3]\n",this->fluidVolume[0]);
+        RLogger::info("Lighter fluid: % -13g [m^3]\n",this->fluidVolume[1]);
+    }
 
     // Without an opening there is no flow to compare. Slip along curved walls
     // alone would leave small and unequal flow rates.
@@ -532,22 +554,17 @@ void RSolverFluid::updateScales()
     this->generateMaterialVecor(RMaterialProperty::Density,eRo);
     this->generateMaterialVecor(RMaterialProperty::DynamicViscosity,eU);
 
-    this->avgRo = 0.0;
-    this->avgU = 0.0;
-    uint n = 0;
+    // Units follow the densest fluid. An average would depend on how many elements
+    // each of the fluids has.
+    this->referenceDensity = 0.0;
+    this->referenceViscosity = 0.0;
     for (uint i=0;i<this->pModel->getNElements();i++)
     {
-        if (eRo[i] != 0.0 && eU[i] != 0.0)
+        if (eU[i] != 0.0 && eRo[i] > this->referenceDensity)
         {
-            this->avgRo += eRo[i];
-            this->avgU += eU[i];
-            n++;
+            this->referenceDensity = eRo[i];
+            this->referenceViscosity = eU[i];
         }
-    }
-    if (n > 0)
-    {
-        this->avgRo /= double(n);
-        this->avgU /= double(n);
     }
 
     this->scales.setMetre(this->findMeshScale());
@@ -575,7 +592,7 @@ void RSolverFluid::updateScales()
         // comparable.
         const double v = RSolverFluid::computeStreamVelocity(*this->pModel,this->nodeVelocity,false);
         const double l = 1.0 / this->scales.getMetre();
-        const double u = this->avgU + 0.1 * zeroEquationCoefficient * this->avgRo * v * l;
+        const double u = this->referenceViscosity + 0.1 * zeroEquationCoefficient * this->referenceDensity * v * l;
 
         if (u > 0.0)
         {
@@ -685,7 +702,15 @@ void RSolverFluid::prepare()
     {
         this->computeFreePressureNodeHeight();
         this->streamVelocity = RSolverFluid::computeStreamVelocity(*this->pModel,this->nodeVelocity,false);
-        this->invStreamVelocity = 1.0 / this->streamVelocity;
+    }
+    if (this->tracksInterface())
+    {
+        if (!this->freezeStabilization)
+        {
+            this->moveInterface();
+        }
+        this->mixFluids();
+        this->computeDensityHead();
     }
     // Held while the Jacobian check perturbs the field, as the stabilisation
     // parameters are - the matrix carries no derivative of it.
@@ -730,6 +755,8 @@ void RSolverFluid::prepare()
         Ap[i].fillValues(0.0);
         bp[i].fill(0.0);
     }
+
+    this->pseudoTimeDamping = this->findPseudoTimeDamping();
 
     std::atomic<bool> abort{false};
 
@@ -795,14 +822,23 @@ void RSolverFluid::prepare()
                     double detJ = this->shapeDerivations[elementID]->getJacobian(intPoint);
                     double integValue = detJ * shapeFunc.getW();
 
+                    // Pressure is interpolated the same way as in the volume, otherwise fluid
+                    // at rest would be pushed through the opening.
+                    double densityHead = 0.0;
+                    for (uint m=0;m<element.size();m++)
+                    {
+                        const uint nodeID = element.getNodeId(m);
+                        densityHead += N[m] * (this->tracksInterface()
+                                               ? this->nodeDensityHead[nodeID]
+                                               : ro * this->freePressureNodeHeight[nodeID]);
+                    }
+
                     for (uint m=0;m<element.size();m++)
                     {
                         uint m4 = m*4;
 
-                        double nh = this->freePressureNodeHeight[element.getNodeId(m)];
-
                         // Pressure vector
-                        double value = N[m] * (fp + ro * gm * nh) * integValue;
+                        double value = N[m] * (fp + densityHead * gm) * integValue;
                         be[m4+0] -= value * normal[0];
                         be[m4+1] -= value * normal[1];
                         be[m4+2] -= value * normal[2];
@@ -1120,8 +1156,20 @@ void RSolverFluid::store()
         this->storeScalar(R_VARIABLE_TURBULENT_DISSIPATION_RATE,R_VARIABLE_APPLY_NODE,this->kEpsilonModel.getNodeDissipation());
     }
 
-    // Results of a previous run with another turbulence model are stale.
+    if (this->tracksInterface())
+    {
+        // Unit of the variable is per cent.
+        RRVector percentage(this->interfaceModel.getNodeFraction());
+        percentage *= 100.0;
+        this->storeScalar(R_VARIABLE_VOF,R_VARIABLE_APPLY_NODE,percentage);
+    }
+
+    // Results of a previous run with other settings are stale.
     std::vector<RVariableType> staleTypes;
+    if (!this->tracksInterface())
+    {
+        staleTypes.push_back(R_VARIABLE_VOF);
+    }
     if (!this->turbulent)
     {
         staleTypes.push_back(R_VARIABLE_TURBULENT_VISCOSITY);
@@ -1183,6 +1231,10 @@ void RSolverFluid::statistics()
         cvgValues.push_back(RIterationInfoValue("Turbulent kinetic energy convergence",this->kEpsilonModel.getEnergyConvergence()));
         cvgValues.push_back(RIterationInfoValue("Turbulent dissipation rate convergence",this->kEpsilonModel.getDissipationConvergence()));
     }
+    if (this->tracksInterface())
+    {
+        cvgValues.push_back(RIterationInfoValue("Interface convergence",this->interfaceModel.getConvergence()));
+    }
 
     RIterationInfo::writeToFile(this->convergenceFileName,this->statsCounter,cvgValues);
 
@@ -1208,6 +1260,10 @@ void RSolverFluid::statistics()
     {
         RLogger::info("Convergence-K: % -13g\n",this->kEpsilonModel.getEnergyConvergence());
         RLogger::info("Convergence-E: % -13g\n",this->kEpsilonModel.getDissipationConvergence());
+    }
+    if (this->tracksInterface())
+    {
+        RLogger::info("Convergence-I: % -13g\n",this->interfaceModel.getConvergence());
     }
     if (this->taskCvgValue > 0.0)
     {
@@ -1868,6 +1924,340 @@ bool RSolverFluid::computeWallDistance()
     return true;
 }
 
+bool RSolverFluid::tracksInterface() const
+{
+    return this->pModel->getProblemSetup().getFluidSetup().getInterfaceTracking();
+}
+
+//! Return property of a material, zero if it has none.
+static double findMaterialValue(const RMaterial &material, RMaterialProperty::Type propertyType, double temperature)
+{
+    const uint position = material.findPosition(propertyType);
+    return (position == material.size()) ? 0.0 : material.get(position).get(temperature);
+}
+
+void RSolverFluid::initializeInterface()
+{
+    if (!this->pModel->getTimeSolver().getEnabled())
+    {
+        throw RError(RError::Type::Application,R_ERROR_REF,"Interface of two fluids can be tracked only in a transient analysis.");
+    }
+    if (this->turbulent)
+    {
+        throw RError(RError::Type::Application,R_ERROR_REF,"Interface of two fluids can not be tracked in a turbulent flow.");
+    }
+
+    // Volumes with the same density and viscosity have the same fluid.
+    typedef struct { uint volumeID; double density; double viscosity; } Fluid;
+    std::vector<Fluid> fluids;
+    std::vector<uint> volumeFluids(this->pModel->getNVolumes(),0);
+    for (uint i=0;i<this->pModel->getNVolumes();i++)
+    {
+        const RVolume &rVolume = this->pModel->getVolume(i);
+        if (rVolume.size() == 0 || !this->computableElements[rVolume.get(0)])
+        {
+            continue;
+        }
+        const double temperature = this->elementTemperature[rVolume.get(0)];
+        const Fluid fluid = { i,
+                              findMaterialValue(rVolume.getMaterial(),RMaterialProperty::Density,temperature),
+                              findMaterialValue(rVolume.getMaterial(),RMaterialProperty::DynamicViscosity,temperature) };
+        uint position = 0;
+        while (position < fluids.size() &&
+               (fluids[position].density != fluid.density || fluids[position].viscosity != fluid.viscosity))
+        {
+            position++;
+        }
+        if (position == fluids.size())
+        {
+            fluids.push_back(fluid);
+        }
+        volumeFluids[i] = position;
+    }
+    if (fluids.size() != 2)
+    {
+        throw RError(RError::Type::Application,R_ERROR_REF,
+                     "Interface can be tracked only between two fluids, but volumes of the model have %u.",uint(fluids.size()));
+    }
+    const uint denser = (fluids[0].density >= fluids[1].density) ? 0 : 1;
+    this->fluidVolumes[0] = fluids[denser].volumeID;
+    this->fluidVolumes[1] = fluids[1-denser].volumeID;
+
+    RRVector elementFraction(this->pModel->getNElements());
+    elementFraction.fill(0.0);
+    for (uint i=0;i<this->pModel->getNVolumes();i++)
+    {
+        const RVolume &rVolume = this->pModel->getVolume(i);
+        for (uint j=0;j<rVolume.size();j++)
+        {
+            elementFraction[rVolume.get(j)] = (volumeFluids[i] == denser) ? 1.0 : 0.0;
+        }
+    }
+
+    this->interfaceModel.meshChanged();
+    this->interfaceModel.initialize({ *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity },elementFraction);
+    this->nodeInflowFraction = this->interfaceModel.getNodeFraction();
+
+    // A restarted analysis and a changed mesh continue from the results.
+    if (!this->firstRun && this->pModel->findVariable(R_VARIABLE_VOF) != RConstants::eod)
+    {
+        RRVector fraction;
+        this->recoverVariable(R_VARIABLE_VOF,R_VARIABLE_APPLY_NODE,this->pModel->getNNodes(),0,fraction,0.0);
+        fraction *= 0.01;
+        this->interfaceModel.setNodeFraction(fraction);
+    }
+}
+
+void RSolverFluid::checkInterfaceTimeStep()
+{
+    if (this->longInterfaceStepReported)
+    {
+        return;
+    }
+    const double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
+    double ratio = 0.0;
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        if (!this->computableElements[i] || !R_ELEMENT_TYPE_IS_VOLUME(this->pModel->getElement(i).getType()))
+        {
+            continue;
+        }
+        const double g = std::sqrt(std::pow(this->elementGravity.x[i],2) +
+                                   std::pow(this->elementGravity.y[i],2) +
+                                   std::pow(this->elementGravity.z[i],2));
+        ratio = std::max(ratio,dt * std::sqrt(g / this->elementScales[i]));
+    }
+    if (ratio > RSolverFluid::maxInterfaceStepRatio)
+    {
+        RLogger::warning("Time step is too long for waves on the interface between fluids. "
+                         "Solution may not converge, time step should be %g times shorter.\n",
+                         ratio / RSolverFluid::maxInterfaceStepRatio);
+        this->longInterfaceStepReported = true;
+    }
+}
+
+void RSolverFluid::findInflowNodes(RBVector &inflowNodes) const
+{
+    const uint nn = this->pModel->getNNodes();
+    inflowNodes.resize(nn);
+    inflowNodes.fill(false);
+
+    // Inward flow through the part of an opening which belongs to a node.
+    std::vector<double> flowRate(nn,0.0);
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        const bool inflow = rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_INFLOW_VELOCITY) ||
+                            rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_INFLOW_VOLURATE);
+        const bool opening = rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_PRESSURE_EXPLICIT) ||
+                             rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_PRESSURE_IMPLICIT);
+        if (!inflow && !opening)
+        {
+            continue;
+        }
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const RElement &rElement = this->pModel->getElement(rSurface.get(j));
+            RR3Vector normal;
+            rElement.findNormal(this->pModel->getNodes(),normal[0],normal[1],normal[2]);
+            double area = 0.0;
+            rElement.findArea(this->pModel->getNodes(),area);
+            if (!this->inwardElements[rSurface.get(j)])
+            {
+                area = -area;
+            }
+            for (uint k=0;k<rElement.size();k++)
+            {
+                const uint nodeID = rElement.getNodeId(k);
+                flowRate[nodeID] += area * (this->nodeVelocity.x[nodeID] * normal[0] +
+                                            this->nodeVelocity.y[nodeID] * normal[1] +
+                                            this->nodeVelocity.z[nodeID] * normal[2]);
+            }
+        }
+    }
+    for (uint i=0;i<nn;i++)
+    {
+        inflowNodes[i] = (flowRate[i] > 0.0);
+    }
+}
+
+void RSolverFluid::moveInterface()
+{
+    if (this->meshChanged)
+    {
+        this->initializeInterface();
+    }
+
+    const RTimeSolver &rTimeSolver = this->pModel->getTimeSolver();
+    if (this->interfaceTimeStep != rTimeSolver.getCurrentTimeStep())
+    {
+        this->interfaceModel.startTimeStep();
+        this->interfaceTimeStep = rTimeSolver.getCurrentTimeStep();
+    }
+
+    if (this->taskIteration == 0)
+    {
+        this->checkInterfaceTimeStep();
+    }
+
+    RBVector inflowNodes;
+    this->findInflowNodes(inflowNodes);
+
+    const RInterfaceModel::Flow flow = { *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity };
+    this->interfaceModel.solve(flow,rTimeSolver.getCurrentTimeStepSize(),inflowNodes,this->nodeInflowFraction);
+
+    const double volumeScale = std::pow(this->scales.getMetre(),3);
+    double totalVolume = 0.0;
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        double volume = 0.0;
+        if (this->computableElements[i] && this->pModel->getElement(i).findVolume(this->pModel->getNodes(),volume))
+        {
+            totalVolume += volume;
+        }
+    }
+    this->fluidVolume[0] = this->interfaceModel.findVolume(flow) / volumeScale;
+    this->fluidVolume[1] = totalVolume / volumeScale - this->fluidVolume[0];
+}
+
+void RSolverFluid::mixFluids()
+{
+    const RRVector &fraction = this->interfaceModel.getNodeFraction();
+    const RMaterial &denser = this->pModel->getVolume(this->fluidVolumes[0]).getMaterial();
+    const RMaterial &lighter = this->pModel->getVolume(this->fluidVolumes[1]).getMaterial();
+
+    if (this->taskIteration == 0 || this->meshChanged)
+    {
+        this->elementUniformGravity = this->elementGravity;
+    }
+
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (!this->computableElements[i] || !R_ELEMENT_TYPE_IS_VOLUME(rElement.getType()))
+        {
+            continue;
+        }
+        double f = 0.0;
+        for (uint j=0;j<rElement.size();j++)
+        {
+            f += fraction[rElement.getNodeId(j)] / double(rElement.size());
+        }
+        const double t = this->elementTemperature[i];
+        const double density1 = findMaterialValue(denser,RMaterialProperty::Density,t);
+        const double density2 = findMaterialValue(lighter,RMaterialProperty::Density,t);
+        this->elementDensity[i] = f * density1 + (1.0 - f) * density2;
+
+        // Layers of both fluids in the element have the same shear stress, what adds up is
+        // their deformation. Mean viscosity would slow down flow along the interface.
+        const double viscosity1 = findMaterialValue(denser,RMaterialProperty::DynamicViscosity,t);
+        const double viscosity2 = findMaterialValue(lighter,RMaterialProperty::DynamicViscosity,t);
+        const double viscosityWeight = f * viscosity2 + (1.0 - f) * viscosity1;
+        this->elementViscosity[i] = (viscosityWeight > 0.0) ? viscosity1 * viscosity2 / viscosityWeight : 0.0;
+
+        // Weight of mean density could not be balanced by pressure, which is linear in
+        // the element, and layers at rest would start to move. Weight is therefore the
+        // gradient of pressure which a column of the fluid has on nodes. It is
+        // the same where density does not change.
+        const RR3Vector g(this->elementUniformGravity.x[i],
+                          this->elementUniformGravity.y[i],
+                          this->elementUniformGravity.z[i]);
+        double centre[3] = { 0.0, 0.0, 0.0 };
+        for (uint j=0;j<rElement.size();j++)
+        {
+            const RNode &rNode = this->pModel->getNode(rElement.getNodeId(j));
+            centre[0] += rNode.getX() / double(rElement.size());
+            centre[1] += rNode.getY() / double(rElement.size());
+            centre[2] += rNode.getZ() / double(rElement.size());
+        }
+        const RRMatrix &B = this->shapeDerivations[i]->getDerivative(0);
+        double weight[3] = { 0.0, 0.0, 0.0 };
+        for (uint j=0;j<rElement.size();j++)
+        {
+            const uint nodeID = rElement.getNodeId(j);
+            const RNode &rNode = this->pModel->getNode(nodeID);
+            const double density = fraction[nodeID] * density1 + (1.0 - fraction[nodeID]) * density2;
+            const double pressure = 0.5 * (this->elementDensity[i] + density)
+                                  * (g[0] * (rNode.getX() - centre[0]) +
+                                     g[1] * (rNode.getY() - centre[1]) +
+                                     g[2] * (rNode.getZ() - centre[2]));
+            for (uint k=0;k<3;k++)
+            {
+                weight[k] += B[j][k] * pressure;
+            }
+        }
+        this->elementGravity.x[i] = weight[0] / this->elementDensity[i];
+        this->elementGravity.y[i] = weight[1] / this->elementDensity[i];
+        this->elementGravity.z[i] = weight[2] / this->elementDensity[i];
+    }
+}
+
+void RSolverFluid::computeDensityHead()
+{
+    this->nodeDensityHead.resize(this->pModel->getNNodes());
+    this->nodeDensityHead.fill(0.0);
+
+    const RRVector &fraction = this->interfaceModel.getNodeFraction();
+    const RMaterial &denser = this->pModel->getVolume(this->fluidVolumes[0]).getMaterial();
+    const RMaterial &lighter = this->pModel->getVolume(this->fluidVolumes[1]).getMaterial();
+
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        if (!rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_PRESSURE_IMPLICIT) || rSurface.size() == 0)
+        {
+            continue;
+        }
+        const double t = this->elementTemperature[rSurface.get(0)];
+        const double density1 = findMaterialValue(denser,RMaterialProperty::Density,t);
+        const double density2 = findMaterialValue(lighter,RMaterialProperty::Density,t);
+
+        std::vector<uint> nodes;
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const RElement &rElement = this->pModel->getElement(rSurface.get(j));
+            for (uint k=0;k<rElement.size();k++)
+            {
+                nodes.push_back(rElement.getNodeId(k));
+            }
+        }
+        std::sort(nodes.begin(),nodes.end());
+        nodes.erase(std::unique(nodes.begin(),nodes.end()),nodes.end());
+        std::sort(nodes.begin(),nodes.end(),[this](uint a, uint b)
+        {
+            return this->freePressureNodeHeight[a] < this->freePressureNodeHeight[b];
+        });
+
+        // Nodes of the same depth have the same pressure. Density above the opening
+        // is the one at its top.
+        const double tolerance = 1.0e-6 * this->freePressureNodeHeight[nodes.back()];
+        double head = 0.0;
+        double lastDepth = 0.0;
+        double lastDensity = -1.0;
+        size_t first = 0;
+        while (first < nodes.size())
+        {
+            const double depth = this->freePressureNodeHeight[nodes[first]];
+            size_t last = first;
+            double density = 0.0;
+            while (last < nodes.size() && this->freePressureNodeHeight[nodes[last]] <= depth + tolerance)
+            {
+                const double f = fraction[nodes[last]];
+                density += f * density1 + (1.0 - f) * density2;
+                last++;
+            }
+            density /= double(last - first);
+            head += 0.5 * (density + ((lastDensity < 0.0) ? density : lastDensity)) * (depth - lastDepth);
+            for (;first<last;first++)
+            {
+                this->nodeDensityHead[nodes[first]] = head;
+            }
+            lastDepth = depth;
+            lastDensity = density;
+        }
+    }
+}
+
 bool RSolverFluid::usesKEpsilonModel() const
 {
     return (this->turbulent && this->pModel->getProblemSetup().getFluidSetup().getTurbulenceModel() == R_TURBULENCE_MODEL_K_EPSILON);
@@ -2085,6 +2475,38 @@ double RSolverFluid::limitByTimeStep(double tau, double dt)
     return 1.0 / std::sqrt(1.0/(tau*tau) + 4.0/(dt*dt));
 }
 
+double RSolverFluid::findPressureStabilization(double ro, double u, double velocity, double h, double dt)
+{
+    // Half of the element Reynolds number separates flow driven by inertia from
+    // the one driven by viscosity, which has a limit also in a fluid at rest.
+    const double Re = 0.5 * ro * velocity * h / u;
+    const double tau = (Re > 3.0) ? 0.5 * h / velocity : ro * h * h * 0.5 * inv6 / u;
+
+    return RSolverFluid::limitByTimeStep(tau,dt);
+}
+
+double RSolverFluid::findStabilizationVelocity(double elementVelocity) const
+{
+    return std::max(elementVelocity,this->streamVelocity);
+}
+
+double RSolverFluid::findPseudoTimeDamping() const
+{
+    // Time step damps a transient analysis and turbulent viscosity a turbulent
+    // flow. The Jacobian check compares the matrix without damping.
+    if (this->turbulent ||
+        this->pModel->getTimeSolver().getEnabled() ||
+        (RSolverFluid::verifyJacobianRequested && !this->jacobianVerified))
+    {
+        return 0.0;
+    }
+    if (this->taskIteration == 0 || !(this->residualMax > 0.0))
+    {
+        return 1.0 / RSolverFluid::pseudoCourantNumber;
+    }
+    return (this->residual / this->residualMax) / RSolverFluid::pseudoCourantNumber;
+}
+
 void RSolverFluid::computeElement(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidMatrixContainer> &matrixManager)
 {
     if (RElement::hasConstantDerivative(this->pModel->getElement(elementID).getType()))
@@ -2109,10 +2531,6 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
     double invro = 1.0 / ro;
     const double ut = this->elementTurbulentViscosity[elementID];
     const double u = this->elementViscosity[elementID] + ut;
-    // In a laminar flow the matrix carries viscosity multiplied by density, which
-    // damps the iteration. Turbulent viscosity damps it enough on its own, there
-    // the matrix carries the same viscosity as the residual.
-    const double uMatrix = this->turbulent ? u : ro * u;
 
     Ae.fill(0.0);
     be.fill(0.0);
@@ -2164,11 +2582,10 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
     RRVector &be1 = matrixCotainer.be1;
     RRVector &be2 = matrixCotainer.be2;
 
-    double mVh = this->streamVelocity;
-    double invmVh = this->invStreamVelocity;
-    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
+    // The residual is always taken at the end of the time step. The matrix follows it
+    // whichever time march approximation is selected, otherwise it would have only
+    // a part of the stiffness and the iteration would converge slowly or not at all.
     double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
-    double alphaDt = alpha * dt;
 
     // Element level input -------------------------------------------
     RR3Vector ve(this->elementVelocity.x[elementID],
@@ -2269,7 +2686,6 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
         // Reynolds numbers
         double roD2u = 0.5 * ro / u;
         double Re = roD2u * mvh * h;
-        double Ren = roD2u * mVh * hn;
 
         // SUPG stabilization parameter
         double Tsupg = 0.0;
@@ -2291,21 +2707,13 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
         }
 
         // PSPG stabilization parameter
-        double Tpspg = 0.0;
-        if (mVh > 0.0)
-        {
-            if (Ren > 0.0 && Ren <= 3.0)
-            {
-                Tpspg = hn * Ren * invmVh * inv6;
-            }
-            else
-            {
-                Tpspg = hn * invmVh * 0.5;
-            }
-        }
+        const double Tpspg = RSolverFluid::findPressureStabilization(ro,u,this->findStabilizationVelocity(mvh),hn,unsteady ? dt : 0.0);
 
         // LSIC stabilization parameter
         double Tlsic = mvh*h * 0.5;
+
+        // Part of the matrix only, see findPseudoTimeDamping().
+        const double pseudoMass = this->pseudoTimeDamping * ro * this->findStabilizationVelocity(mvh) / hn;
 
         double value = 0.0;
         for (uint m=0;m<nen;m++)
@@ -2339,7 +2747,7 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
                 ce[m3+1][n3+1] = value;
                 ce[m3+2][n3+2] = value;
                 // k matrix
-                value = uMatrix;
+                value = u;
                 double tmpValue = B00 + B11 + B22;
                 ke[m3+0][n3+0] = value * (tmpValue + B00);
                 ke[m3+1][n3+0] = value * (           B01);
@@ -2538,7 +2946,7 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
                 if (unsteady)
                 {
                     Ae11[m][n] = me[m][n] + cte[m][n]
-                               + alphaDt * (
+                               + dt * (
                                               ce[m][n]    + cpe[m][n]
                                             + ctpe[m][n]  + ke[m][n]
                                             + kte[m][n]   + ktpe[m][n]
@@ -2561,7 +2969,7 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
                     Ae12[m][n] = -dt * (ge[m][n] - yte[m][n]);
                     Ae21[n][m] = bte[n][m]
                                + dt * geT[n][m]
-                               + alphaDt * (ye[n][m] + ype[n][m]);
+                               + dt * (ye[n][m] + ype[n][m]);
                 }
                 else
                 {
@@ -2637,6 +3045,10 @@ void RSolverFluid::computeElementGeneral(unsigned int elementID, RRMatrix &Ae, R
 
                 Ae[m4+3][n4+3] += Ae22[m][n] * integValue;
             }
+            Ae[m4+0][m4+0] += N[m] * pseudoMass * integValue;
+            Ae[m4+1][m4+1] += N[m] * pseudoMass * integValue;
+            Ae[m4+2][m4+2] += N[m] * pseudoMass * integValue;
+
             be[m4+0] += be1[m3+0] * integValue;
             be[m4+1] += be1[m3+1] * integValue;
             be[m4+2] += be1[m3+2] * integValue;
@@ -2657,21 +3069,16 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
     double invro = 1.0 / ro;
     const double ut = this->elementTurbulentViscosity[elementID];
     const double u = this->elementViscosity[elementID] + ut;
-    // In a laminar flow the matrix carries viscosity multiplied by density, which
-    // damps the iteration. Turbulent viscosity damps it enough on its own, there
-    // the matrix carries the same viscosity as the residual.
-    const double uMatrix = this->turbulent ? u : ro * u;
 
     Ae.fill(0.0);
     be.fill(0.0);
 
     FluidMatrixContainer &matrixCotainer = matrixManager.getMatricies(element.getType());
 
-    double mVh = this->streamVelocity;
-    double invmVh = this->invStreamVelocity;
-    double alpha = this->pModel->getTimeSolver().getTimeMarchApproximationCoefficient();
+    // The residual is always taken at the end of the time step. The matrix follows it
+    // whichever time march approximation is selected, otherwise it would have only
+    // a part of the stiffness and the iteration would converge slowly or not at all.
     double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
-    double alphaDt = alpha * dt;
 
     // Element level input -------------------------------------------
     RR3Vector ve(this->elementVelocity.x[elementID],
@@ -2761,7 +3168,6 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
     // Reynolds numbers
     double roD2u = 0.5 * ro / u;
     double Re = roD2u * mvh * h;
-    double Ren = roD2u * mVh * hn;
 
     // SUPG stabilization parameter
     double Tsupg = 0.0;
@@ -2783,18 +3189,7 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
     }
 
     // PSPG stabilization parameter
-    double Tpspg = 0.0;
-    if (mVh > 0.0)
-    {
-        if (Ren > 0.0 && Ren <= 3.0)
-        {
-            Tpspg = hn * Ren * invmVh * inv6;
-        }
-        else
-        {
-            Tpspg = hn * invmVh * 0.5;
-        }
-    }
+    const double Tpspg = RSolverFluid::findPressureStabilization(ro,u,this->findStabilizationVelocity(mvh),hn,unsteady ? dt : 0.0);
 
     // LSIC stabilization parameter
     double Tlsic = mvh*h * 0.5;
@@ -2803,6 +3198,8 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
     const double veVex1 = ve[0]*vex[1] + ve[1]*vey[1] + ve[2]*vez[1];
     const double veVex2 = ve[0]*vex[2] + ve[1]*vey[2] + ve[2]*vez[2];
     const double divV = vex[0] + vey[1] + vez[2];
+    // Part of the matrix only, see findPseudoTimeDamping().
+    const double pseudoMass = this->pseudoTimeDamping * ro * this->findStabilizationVelocity(mvh) / hn;
     // Acceleration integrated over the element.
     RR3Vector ae(0.0,0.0,0.0);
     if (unsteady)
@@ -2854,28 +3251,33 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
             double a21 = 0.0;
             double a22 = 0.0;
 
+            if (m == n)
+            {
+                a00 = a11 = a22 = iNm * pseudoMass;
+            }
+
             if (unsteady)
             {
                 const double mass = ro * iNiNmn;
                 const double ctilde = Tsupg * ro * vdivm * iNn;
                 const double ctpeScale = Tsupg * ro * iNn;
-                a00 += mass + ctilde + alphaDt * (ctpeScale * Bm0 * ax[n]);
-                a10 +=                     alphaDt * (ctpeScale * Bm0 * ay[n]);
-                a20 +=                     alphaDt * (ctpeScale * Bm0 * az[n]);
-                a01 +=                     alphaDt * (ctpeScale * Bm1 * ax[n]);
-                a11 += mass + ctilde + alphaDt * (ctpeScale * Bm1 * ay[n]);
-                a21 +=                     alphaDt * (ctpeScale * Bm1 * az[n]);
-                a02 +=                     alphaDt * (ctpeScale * Bm2 * ax[n]);
-                a12 +=                     alphaDt * (ctpeScale * Bm2 * ay[n]);
-                a22 += mass + ctilde + alphaDt * (ctpeScale * Bm2 * az[n]);
+                a00 += mass + ctilde + dt * (ctpeScale * Bm0 * ax[n]);
+                a10 +=                     dt * (ctpeScale * Bm0 * ay[n]);
+                a20 +=                     dt * (ctpeScale * Bm0 * az[n]);
+                a01 +=                     dt * (ctpeScale * Bm1 * ax[n]);
+                a11 += mass + ctilde + dt * (ctpeScale * Bm1 * ay[n]);
+                a21 +=                     dt * (ctpeScale * Bm1 * az[n]);
+                a02 +=                     dt * (ctpeScale * Bm2 * ax[n]);
+                a12 +=                     dt * (ctpeScale * Bm2 * ay[n]);
+                a22 += mass + ctilde + dt * (ctpeScale * Bm2 * az[n]);
             }
 
             const double ce = ro * iNm * vdiv[n];
-            a00 += unsteady ? alphaDt * ce : ce;
-            a11 += unsteady ? alphaDt * ce : ce;
-            a22 += unsteady ? alphaDt * ce : ce;
+            a00 += unsteady ? dt * ce : ce;
+            a11 += unsteady ? dt * ce : ce;
+            a22 += unsteady ? dt * ce : ce;
 
-            const double kScale = uMatrix * wt;
+            const double kScale = u * wt;
             const double k00 = kScale * (tmpValue + B00);
             const double k10 = kScale * B01;
             const double k20 = kScale * B02;
@@ -2916,15 +3318,15 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
 
             if (unsteady)
             {
-                a00 += alphaDt * (steady00 - B00 * epeScale) + dt * B00 * epeScale;
-                a01 += alphaDt * (steady01 - B01 * epeScale) + dt * B01 * epeScale;
-                a02 += alphaDt * (steady02 - B02 * epeScale) + dt * B02 * epeScale;
-                a10 += alphaDt * (steady10 - B10 * epeScale) + dt * B10 * epeScale;
-                a11 += alphaDt * (steady11 - B11 * epeScale) + dt * B11 * epeScale;
-                a12 += alphaDt * (steady12 - B12 * epeScale) + dt * B12 * epeScale;
-                a20 += alphaDt * (steady20 - B20 * epeScale) + dt * B20 * epeScale;
-                a21 += alphaDt * (steady21 - B21 * epeScale) + dt * B21 * epeScale;
-                a22 += alphaDt * (steady22 - B22 * epeScale) + dt * B22 * epeScale;
+                a00 += dt * (steady00 - B00 * epeScale) + dt * B00 * epeScale;
+                a01 += dt * (steady01 - B01 * epeScale) + dt * B01 * epeScale;
+                a02 += dt * (steady02 - B02 * epeScale) + dt * B02 * epeScale;
+                a10 += dt * (steady10 - B10 * epeScale) + dt * B10 * epeScale;
+                a11 += dt * (steady11 - B11 * epeScale) + dt * B11 * epeScale;
+                a12 += dt * (steady12 - B12 * epeScale) + dt * B12 * epeScale;
+                a20 += dt * (steady20 - B20 * epeScale) + dt * B20 * epeScale;
+                a21 += dt * (steady21 - B21 * epeScale) + dt * B21 * epeScale;
+                a22 += dt * (steady22 - B22 * epeScale) + dt * B22 * epeScale;
             }
             else
             {
@@ -2967,9 +3369,9 @@ void RSolverFluid::computeElementConstantDerivative(unsigned int elementID, RRMa
             const double ype2 = ypeScale * (Bm0*vez[0] + Bm1*vez[1] + Bm2*vez[2]);
             if (unsteady)
             {
-                Ae[m4+3][n4+0] += bteScale * Bm0 + dt * (Bn0 * geTScale) + alphaDt * (yeScale * Bm0 + ype0);
-                Ae[m4+3][n4+1] += bteScale * Bm1 + dt * (Bn1 * geTScale) + alphaDt * (yeScale * Bm1 + ype1);
-                Ae[m4+3][n4+2] += bteScale * Bm2 + dt * (Bn2 * geTScale) + alphaDt * (yeScale * Bm2 + ype2);
+                Ae[m4+3][n4+0] += bteScale * Bm0 + dt * (Bn0 * geTScale) + dt * (yeScale * Bm0 + ype0);
+                Ae[m4+3][n4+1] += bteScale * Bm1 + dt * (Bn1 * geTScale) + dt * (yeScale * Bm1 + ype1);
+                Ae[m4+3][n4+2] += bteScale * Bm2 + dt * (Bn2 * geTScale) + dt * (yeScale * Bm2 + ype2);
             }
             else
             {
@@ -3296,9 +3698,12 @@ void RSolverFluid::updateResidualAndRelaxation()
         // history and takes the full step until told otherwise.
         this->residualFirst = this->residual;
         this->previousResidual = this->residual;
+        this->residualMax = this->residual;
         this->relaxation = 1.0;
         return;
     }
+
+    this->residualMax = std::max(this->residualMax,this->residual);
 
     // The residual of this pass judges the step the previous pass took: the
     // matrix is not the exact derivative of the residual, so a full step can
@@ -3332,7 +3737,7 @@ double RSolverFluid::findReScale() const
     double v = RSolverFluid::computeStreamVelocity(*this->pModel,this->nodeVelocity,true);
     double l = 1.0 / this->scales.getMetre();
 
-    double Re = (this->avgU == 0.0) ? 1.0 : this->avgRo * v * l / this->avgU;
+    double Re = (this->referenceViscosity == 0.0) ? 1.0 : this->referenceDensity * v * l / this->referenceViscosity;
 
     return (Re == 0.0) ? 1.0 : 1.0e-2 / Re;
 }
@@ -3342,7 +3747,7 @@ double RSolverFluid::findWeightScale() const
     double v = RSolverFluid::computeStreamVelocity(*this->pModel,this->nodeVelocity,true);
     double l = 1.0 / this->scales.getMetre();
 
-    double ws = (this->avgU == 0.0) ? 1.0 : 1.0 *  v / (this->avgU * l * l);
+    double ws = (this->referenceViscosity == 0.0) ? 1.0 : 1.0 *  v / (this->referenceViscosity * l * l);
     if (this->pModel->getTimeSolver().getEnabled())
     {
         ws /= this->pModel->getTimeSolver().getCurrentTimeStepSize();

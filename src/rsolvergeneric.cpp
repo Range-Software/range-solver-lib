@@ -52,6 +52,7 @@ void RSolverGeneric::run(bool firstExecution, uint taskIteration, double taskCvg
     if (this->taskIteration == 0)
     {
         this->findComputableElements(this->problemType);
+        this->checkElementTypes();
         this->findIncludableElements();
         this->findInwardElements();
         this->updateLocalRotations();
@@ -1210,6 +1211,26 @@ void RSolverGeneric::findComputableElements(RProblemType problemType)
                     this->computableElements[pElementGroup->get(k)] = true;
                 }
             }
+        }
+    }
+}
+
+void RSolverGeneric::checkElementTypes() const
+{
+    // Radiation is exchanged by surfaces and mesh generator solves no equations.
+    if (this->problemType == R_PROBLEM_RADIATIVE_HEAT || this->problemType == R_PROBLEM_MESH)
+    {
+        return;
+    }
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElementType type = this->pModel->getElement(i).getType();
+        if (this->computableElements[i] && R_ELEMENT_TYPE_IS_VOLUME(type) && RElement::getNIntegrationPoints(type) == 0)
+        {
+            throw RError(RError::Type::Application,R_ERROR_REF,
+                         "Unsupported element type \'%s\'. Problem type \'%s\' can be solved only with tetrahedral volume elements.",
+                         RElement::getName(type).toUtf8().constData(),
+                         RProblem::getName(this->problemType).toUtf8().constData());
         }
     }
 }

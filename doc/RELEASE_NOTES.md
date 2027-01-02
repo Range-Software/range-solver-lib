@@ -44,6 +44,48 @@
 - Added unit tests `tst_solver_fluid_turbulence`, `tst_solver_fluid_k_epsilon` and
   `tst_turbulent_mixing`
 
+#### Laminar flow
+
+- **RSolverFluid** converges in fewer passes. Steady channels need 6 to 11 passes at Reynolds
+  numbers from 1 to 2000. It was 30 at 1, and from 30 up the residual hardly fell in 50 passes:
+  - the matrix carries dynamic viscosity as the residual does. It was multiplied by density
+  - a steady laminar flow is damped by a mass term in the matrix, see `findPseudoTimeDamping()`.
+    It follows the residual and does not change the solution. This replaces the damping by the
+    wrong viscosity, which was needed before (see *Fluid Jacobian defects* in version 1.2.0)
+  - the matrix of a transient analysis is taken at the end of the time step as the residual is,
+    for all time march approximations. Central difference had only half of the stiffness
+- **RSolverFluid** PSPG stabilization parameter is found from velocity of the element, which is not
+  taken lower than the stream velocity, and is limited by the time step in a transient analysis, see
+  new `findPressureStabilization()`. Results of all flow computations change slightly
+- **RSolverFluid** units of the solver follow the densest fluid instead of an average over elements
+- Added unit test `tst_solver_fluid_laminar`
+
+#### Interface of two fluids
+
+- **RInterfaceModel** new class tracks the interface between two immiscible fluids on a fixed mesh
+  by a conservative level set:
+  - volume fraction is carried by flux-corrected transport and stays between 0 and 1. A time step is
+    divided into as many steps as the flow needs
+  - the interface is kept about three elements thick by compression along its normal
+  - volume of each fluid follows the flow through boundaries, also when the computed flow is not
+    exactly divergence free
+  - only linear tetrahedra are supported, and the fraction has to be given where fluid enters
+- **RSolverFluid** computes flow of two immiscible fluids. It is selected by
+  `RFluidSetup::setInterfaceTracking()`:
+  - the two fluids are found from materials of volumes, which say where each of them is at the
+    beginning. Flow has to be transient and laminar, and surface tension is not included
+  - the interface moves in every pass. Density of an element is the mean of both fluids, viscosity
+    the mean of their resistances `1/mu`, and weight is the one which pressure can balance, so layers at
+    rest do not move
+  - *Pressure (implicit)* follows the weight of both fluids above each point of the opening
+  - fluid which enters through an opening is the one which was there at the beginning
+  - volume fraction of the denser fluid is stored on nodes as `R_VARIABLE_VOF` and recovered on restart.
+    Its change is included in the convergence test and in the convergence file, and volumes of
+    both fluids are logged
+  - a warning is shown when the time step is too long for waves on the interface
+- Added unit tests `tst_interface_model` and `tst_solver_fluid_interface`, which compares a collapsing
+  column of water with measurements of Martin and Moyce (1952)
+
 #### Model records
 
 - Records of time steps have 8 digits in their file names. When a solution is restarted,
@@ -53,6 +95,16 @@
 
 ### Bug fixes
 
+- All solvers of equations stop with an error when they should compute wedge or hexahedral elements
+  (`R_ELEMENT_WEDGE1`, `R_ELEMENT_HEXA1`), see new `RSolverGeneric::checkElementTypes()`. These
+  elements have no shape functions, so they were left out and results were zero without any warning.
+  Added unit test `tst_solver_element_types`
+- **RSolverFluid** pressure of *Pressure (implicit)* is interpolated over elements of the opening. Each node
+  used its own depth only, so gravity pushed a fluid at rest through a vertical opening
+- **RSolverStress** von Mises and normal stress of volume elements are zero where stress is the same
+  in all directions, such as in a uniformly heated part held on all sides. They could be NaN, the
+  square root of a negative rounding error, and the solution could then fail with
+  `Condition failed 'minDisplayValue <= maxDisplayValue'`
 - **RSolverHeat** natural convection agrees with the exact solution of a cooled column:
   - gravity is scaled with the model. Heat transfer coefficient was correct only for models with the largest
     dimension of 1 m. It was 56 % of the correct one at 10 cm, and too large above 1 m

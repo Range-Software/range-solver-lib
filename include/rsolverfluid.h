@@ -6,6 +6,7 @@
 
 #include <rml_element_shape_derivation.h>
 
+#include "rinterfacemodel.h"
 #include "rkepsilonmodel.h"
 #include "rmatrixmanager.h"
 #include "rsolvergeneric.h"
@@ -28,6 +29,17 @@ class RSolverFluid : public RSolverGeneric
 
         //! Step of the central difference used by verifyJacobian().
         static const double differenceStep;
+
+        //! Number of elements crossed by the flow in the pseudo time step of the
+        //! first pass, see findPseudoTimeDamping().
+        static const double pseudoCourantNumber;
+
+        //! Largest change of the volume fraction of a fluid in one pass of a converged
+        //! solution.
+        static const double maxInterfaceChange;
+        //! Longest time step relative to sqrt(h/g), the time in which a wave crosses an
+        //! element of size h. Flow and interface overshoot each other in longer ones.
+        static const double maxInterfaceStepRatio;
 
         //! Smallest share of the computed increment the under-relaxation may
         //! fall back to. A step shorter than this buys nothing.
@@ -65,7 +77,6 @@ class RSolverFluid : public RSolverGeneric
 
         //! Stream velocity.
         double streamVelocity;
-        double invStreamVelocity;
 
         //! Element density.
         RRVector elementDensity;
@@ -89,10 +100,10 @@ class RSolverFluid : public RSolverGeneric
         //! model only.
         RKEpsilonModel kEpsilonModel;
 
-        //! Average density.
-        double avgRo;
-        //! Average dynamic viscosity.
-        double avgU;
+        //! Density and dynamic viscosity of the densest fluid, which set the units
+        //! of the solver.
+        double referenceDensity;
+        double referenceViscosity;
 
         //! Velocity convergence.
         double cvgV;
@@ -133,12 +144,35 @@ class RSolverFluid : public RSolverGeneric
         double residualFirst;
         //! Residual of the previous pass of the current solve.
         double previousResidual;
+        //! Largest residual of the current solve.
+        double residualMax;
+        //! Current value of findPseudoTimeDamping().
+        double pseudoTimeDamping;
         //! Share of the computed increment which is actually applied. One means
         //! the full Newton step.
         double relaxation;
 
         //! Guards the one-time warm-start of x on a restarted run.
         bool xInitialized;
+
+        //! Interface between two fluids. Volume fraction belongs to the denser one.
+        RInterfaceModel interfaceModel;
+        //! Volumes which materials of the denser and of the lighter fluid are taken from.
+        uint fluidVolumes[2];
+        //! Volume fraction of the denser fluid at the beginning of the analysis. Fluid
+        //! which enters is the one which was there.
+        RRVector nodeInflowFraction;
+        //! Time step for which the interface was moved.
+        uint interfaceTimeStep;
+        //! Gravity before mixFluids() changes it in elements with both fluids.
+        RSolverCartesianVector<RRVector> elementUniformGravity;
+        //! Integral of density from the top of the model down to nodes of surfaces with
+        //! implicit pressure.
+        RRVector nodeDensityHead;
+        //! Volumes of both fluids in units of the model.
+        double fluidVolume[2];
+        //! Too long time step has been reported.
+        bool longInterfaceStepReported;
 
         //! Whether the finite-difference Jacobian check was asked for.
         static bool verifyJacobianRequested;
@@ -238,6 +272,28 @@ class RSolverFluid : public RSolverGeneric
         //! Warn once if flow computed as laminar is probably turbulent.
         void checkReynoldsNumber();
 
+        //! Return true if interface between two fluids is tracked.
+        bool tracksInterface() const;
+
+        //! Find the two fluids and where each of them is at the beginning.
+        void initializeInterface();
+
+        //! Move the interface by the current velocity field.
+        void moveInterface();
+
+        //! Warn once if the time step is too long for the interface.
+        void checkInterfaceTimeStep();
+
+        //! Find nodes of openings where fluid enters.
+        void findInflowNodes(RBVector &inflowNodes) const;
+
+        //! Mix density and viscosity of elements by volume fractions of fluids and find
+        //! their weight.
+        void mixFluids();
+
+        //! Find nodeDensityHead.
+        void computeDensityHead();
+
         //! Return true if flow is computed with k-epsilon model.
         bool usesKEpsilonModel() const;
 
@@ -257,6 +313,18 @@ class RSolverFluid : public RSolverGeneric
 
         //! Compute tetrahedra element matrix.
         void computeElementConstantDerivative(unsigned int elementID, RRMatrix &Ae, RRVector &be, RMatrixManager<FluidMatrixContainer> &matrixManager);
+
+        //! Return velocity used in the stabilization of pressure. It is not lower than
+        //! the stream velocity: in nearly still fluid the stabilization would
+        //! otherwise grow until it loses mass.
+        double findStabilizationVelocity(double elementVelocity) const;
+
+        //! Find inverse Courant number of the pseudo time step which damps the
+        //! iteration of a steady laminar flow. The full step of a flow which is far
+        //! from the solution would overshoot. The step grows as the residual
+        //! falls, and since it is in the matrix only, the solution does not
+        //! depend on it.
+        double findPseudoTimeDamping() const;
 
         //! Update the residual of the current pass and, from how it compares
         //! with the previous one, the relaxation of the step about to be taken.
@@ -309,6 +377,11 @@ class RSolverFluid : public RSolverGeneric
         //! would then outgrow the inertia and the solution would grow without
         //! limits. The limited value stays below half of the time step.
         static double limitByTimeStep(double tau, double dt);
+
+        //! Find PSPG stabilization parameter from density, effective viscosity,
+        //! velocity and size of an element. It is limited by the time step if that
+        //! is not zero, see limitByTimeStep().
+        static double findPressureStabilization(double ro, double u, double velocity, double h, double dt);
 
         //! Find stream velocity.
         static double computeStreamVelocity(const RModel &rModel,

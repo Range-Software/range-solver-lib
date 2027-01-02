@@ -56,7 +56,7 @@ inline void addQuad(RModel &model, uint groupID, uint n0, uint n1, uint n2, uint
 }
 
 //! Split a hexahedron into six tetrahedra.
-inline void addHexahedron(RModel &model, const std::array<uint,8> &h)
+inline void addHexahedron(RModel &model, const std::array<uint,8> &h, uint groupID = 0)
 {
     const uint tetras[6][4] = { {0,1,2,6}, {0,2,3,6}, {0,3,7,6}, {0,7,4,6}, {0,4,5,6}, {0,5,1,6} };
     for (const auto &t : tetras)
@@ -66,7 +66,7 @@ inline void addHexahedron(RModel &model, const std::array<uint,8> &h)
         {
             element.setNodeId(n,h[t[n]]);
         }
-        model.addElement(element,true,0);
+        model.addElement(element,true,groupID);
     }
 }
 
