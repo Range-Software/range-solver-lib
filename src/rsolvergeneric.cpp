@@ -219,6 +219,11 @@ void RSolverGeneric::finishTask()
 
 }
 
+void RSolverGeneric::finishTimeStep()
+{
+
+}
+
 void RSolverGeneric::finishSteadyState(uint)
 {
 
@@ -1048,6 +1053,12 @@ void RSolverGeneric::generateHeatVector(RRVector &heatValues, RBVector &setValue
             double measure = this->findElementGroupMeasure(*pElementGroup);
             if (measure < RConstants::eps)
             {
+                // Solids and fluids are solved by two tasks, heat of one is not lost in the other.
+                const RProblemTypeMask heatMask = R_PROBLEM_HEAT | R_PROBLEM_FLUID_HEAT;
+                if ((this->pModel->getProblemTaskTree().getProblemTypeMask() & heatMask) == heatMask)
+                {
+                    continue;
+                }
                 RLogger::warning("Heat boundary condition on entity \'%s\' is ignored - the entity has no computable elements.\n",
                                  pElementGroup->getName().toUtf8().constData());
                 continue;

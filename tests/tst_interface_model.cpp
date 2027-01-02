@@ -26,6 +26,12 @@ private slots:
     void wholeFluidStaysWhole();
     void elementsSetNodes();
     void otherElementsAreRefused();
+    void curvatureOfDrop_data();
+    void curvatureOfDrop();
+    void curvatureAtWall_data();
+    void curvatureAtWall();
+    void curvatureOfRoundDropOnWall_data();
+    void curvatureOfRoundDropOnWall();
 };
 
 namespace
@@ -379,6 +385,238 @@ void TestInterfaceModel::otherElementsAreRefused()
     box.shapeDerivations.push_back(nullptr);
     RInterfaceModel interfaceModel;
     QVERIFY_THROWS_EXCEPTION(RError,interfaceModel.findVolume(box.flow()));
+}
+
+void TestInterfaceModel::curvatureOfDrop_data()
+{
+    QTest::addColumn<double>("middleShare");
+    QTest::addColumn<bool>("sphere");
+    QTest::addColumn<double>("radius");
+    QTest::addColumn<double>("tolerance");
+
+    // Radius in elements. The error falls with its square.
+    for (double radius : { 3.0, 5.0, 8.0, 12.0 })
+    {
+        for (double middleShare : { 0.0, 0.5 })
+        {
+            // Crossings with edges are found by linear interpolation. Its error does not
+            // fall faster than curvature itself.
+            const double tolerance = std::max(1.25 / (radius*radius),(middleShare > 0.0) ? 0.02 : 0.0);
+            QTest::addRow("cylinder %g, middle share %g",radius,middleShare) << middleShare << false << radius << tolerance;
+            QTest::addRow("sphere %g, middle share %g",radius,middleShare) << middleShare << true << radius << tolerance;
+        }
+    }
+}
+
+void TestInterfaceModel::curvatureOfDrop()
+{
+    QFETCH(double,middleShare);
+    QFETCH(bool,sphere);
+    QFETCH(double,radius);
+    QFETCH(double,tolerance);
+
+    // A quarter or an eighth of the drop, its planes of symmetry are walls.
+    const uint n = uint(radius) + 5;
+    const double h = 0.01;
+    Box box(n,n,sphere ? n : 1,h);
+    std::vector<RInterfaceModel::Wall> walls;
+    for (uint i=0;i<box.model.getNNodes();i++)
+    {
+        const RR3Vector x = position(box.model,i);
+        for (uint k=0;k<3;k++)
+        {
+            if (x[k] < 0.5*h || (k == 2 && !sphere))
+            {
+                RR3Vector normal(0.0,0.0,0.0);
+                normal[k] = 1.0;
+                normal *= (x[k] < 0.5*h) ? -1.0 : 1.0;
+                walls.push_back({i,normal,0.0});
+            }
+        }
+    }
+    const auto distance = [&](const RR3Vector &x) { return radius*h - std::sqrt(x[0]*x[0] + x[1]*x[1] + (sphere ? x[2]*x[2] : 0.0)); };
+    RInterfaceModel model;
+    model.setWalls(walls,box.model.getNNodes());
+
+    model.setNodeFraction(box.values([&](const RR3Vector &x) { return profile(distance(x),h); }));
+    RRVector curvature;
+    model.findCurvature(box.flow(),middleShare,curvature);
+    RRVector stepCurvature;
+    // As at the beginning of an analysis, where elements are full of one of the fluids.
+    // Their steps are a part of the shape, so curvature is right only on average.
+    RRVector elementFraction(box.model.getNElements());
+    for (uint i=0;i<box.model.getNElements();i++)
+    {
+        const RElement &rElement = box.model.getElement(i);
+        RR3Vector center(0.0,0.0,0.0);
+        for (uint j=0;j<rElement.size();j++)
+        {
+            const RR3Vector x = position(box.model,rElement.getNodeId(j));
+            for (uint k=0;k<3;k++)
+            {
+                center[k] += x[k] / double(rElement.size());
+            }
+        }
+        elementFraction[i] = (distance(center) > 0.0) ? 1.0 : 0.0;
+    }
+    model.formProfile(box.flow(),elementFraction);
+    model.findCurvature(box.flow(),middleShare,stepCurvature);
+
+    const double expected = (sphere ? 2.0 : 1.0) / (radius*h);
+    double maxError = 0.0;
+    double stepMean = 0.0;
+    uint count = 0;
+    for (uint i=0;i<curvature.size();i++)
+    {
+        if (std::fabs(distance(position(box.model,i))) < 1.5*h)
+        {
+            maxError = std::max(maxError,std::fabs(curvature[i]/expected - 1.0));
+            stepMean += stepCurvature[i]/expected - 1.0;
+            count++;
+        }
+    }
+    qInfo("largest error %g, mean error of a drop with steps %g",maxError,stepMean/count);
+    QCOMPARE_LT(maxError,tolerance);
+    QCOMPARE_LT(std::fabs(stepMean/count),0.25);
+}
+
+void TestInterfaceModel::curvatureAtWall_data()
+{
+    QTest::addColumn<double>("middleShare");
+    QTest::addColumn<double>("angle");
+    QTest::addColumn<double>("radius");
+
+    for (double angle : { 30.0, 45.0, 60.0, 90.0, 120.0, 135.0, 150.0 })
+    {
+        // Radius in elements, zero for a flat interface.
+        for (double radius : { 0.0, 8.0 })
+        {
+            for (double middleShare : { 0.0, 0.5 })
+            {
+                QTest::addRow("%g degrees, radius %g, middle share %g",angle,radius,middleShare) << middleShare << angle << radius;
+            }
+        }
+    }
+}
+
+//! Interface which has its contact angle at the wall x = 0 has the same curvature there
+//! as elsewhere.
+void TestInterfaceModel::curvatureAtWall()
+{
+    QFETCH(double,middleShare);
+    QFETCH(double,angle);
+    QFETCH(double,radius);
+
+    const uint n = 20;
+    const double h = 0.01;
+    Box box(n,n,1,h);
+    const double cosAngle = std::cos(angle * std::acos(-1.0) / 180.0);
+    const double sinAngle = std::sin(angle * std::acos(-1.0) / 180.0);
+    std::vector<RInterfaceModel::Wall> walls;
+    for (uint i=0;i<box.model.getNNodes();i++)
+    {
+        const RR3Vector x = position(box.model,i);
+        walls.push_back({i,RR3Vector(0.0,0.0,(x[2] < 0.5*h) ? -1.0 : 1.0),0.0});
+        if (x[0] < 0.5*h)
+        {
+            walls.push_back({i,RR3Vector(-1.0,0.0,0.0),cosAngle});
+        }
+    }
+    // It passes through the middle of the wall. The first fluid is below.
+    const auto distance = [&](const RR3Vector &x)
+    {
+        const double y = x[1] - 0.5*n*h;
+        if (radius == 0.0)
+        {
+            return -cosAngle*x[0] - sinAngle*y;
+        }
+        return radius*h - std::hypot(x[0] + radius*h*cosAngle,y + radius*h*sinAngle);
+    };
+    RInterfaceModel model;
+    model.setWalls(walls,box.model.getNNodes());
+    model.setNodeFraction(box.values([&](const RR3Vector &x) { return profile(distance(x),h); }));
+    RRVector curvature;
+    model.findCurvature(box.flow(),middleShare,curvature);
+
+    const double expected = (radius == 0.0) ? 0.0 : 1.0 / (radius*h);
+    double maxError = 0.0;
+    for (uint i=0;i<curvature.size();i++)
+    {
+        const RR3Vector x = position(box.model,i);
+        if (std::fabs(distance(x)) < 1.5*h && x[0] < 3.5*h && std::fabs(x[1] - 0.5*n*h) < 5.0*h)
+        {
+            maxError = std::max(maxError,std::fabs(curvature[i] - expected)*h);
+        }
+    }
+    qInfo("largest error %g of 1/h",maxError);
+    QCOMPARE_LT(maxError,0.02);
+}
+
+void TestInterfaceModel::curvatureOfRoundDropOnWall_data()
+{
+    QTest::addColumn<double>("middleShare");
+    QTest::addColumn<double>("angle");
+
+    for (double angle : { 30.0, 60.0, 90.0, 120.0 })
+    {
+        for (double middleShare : { 0.0, 0.5 })
+        {
+            QTest::addRow("%g degrees, middle share %g",angle,middleShare) << middleShare << angle;
+        }
+    }
+}
+
+//! Quarter of a round drop on the wall y = 0. Planes x = 0 and z = 0 are planes of symmetry.
+void TestInterfaceModel::curvatureOfRoundDropOnWall()
+{
+    QFETCH(double,middleShare);
+    QFETCH(double,angle);
+
+    const double h = 0.01;
+    const double cosAngle = std::cos(angle * std::acos(-1.0) / 180.0);
+    const double sinAngle = std::sin(angle * std::acos(-1.0) / 180.0);
+    // The widest part of the drop has a radius of 8 elements.
+    const double radius = 8.0 * h / ((angle > 90.0) ? 1.0 : sinAngle);
+    const uint n = 12;
+    const uint ny = uint(radius * (1.0 - cosAngle) / h) + 4;
+    Box box(n,ny,n,h);
+    std::vector<RInterfaceModel::Wall> walls;
+    for (uint i=0;i<box.model.getNNodes();i++)
+    {
+        const RR3Vector x = position(box.model,i);
+        if (x[0] < 0.5*h)
+        {
+            walls.push_back({i,RR3Vector(-1.0,0.0,0.0),0.0});
+        }
+        if (x[1] < 0.5*h)
+        {
+            walls.push_back({i,RR3Vector(0.0,-1.0,0.0),cosAngle});
+        }
+        if (x[2] < 0.5*h)
+        {
+            walls.push_back({i,RR3Vector(0.0,0.0,-1.0),0.0});
+        }
+    }
+    const auto distance = [&](const RR3Vector &x)
+    {
+        return radius - std::sqrt(x[0]*x[0] + std::pow(x[1] + radius*cosAngle,2) + x[2]*x[2]);
+    };
+    RInterfaceModel model;
+    model.setWalls(walls,box.model.getNNodes());
+    model.setNodeFraction(box.values([&](const RR3Vector &x) { return profile(distance(x),h); }));
+    RRVector curvature;
+    model.findCurvature(box.flow(),middleShare,curvature);
+
+    double maxError = 0.0;
+    for (uint i=0;i<curvature.size();i++)
+    {
+        if (std::fabs(distance(position(box.model,i))) < h)
+        {
+            maxError = std::max(maxError,std::fabs(curvature[i]*radius/2.0 - 1.0));
+        }
+    }
+    qInfo("largest error %g %%",100.0*maxError);
+    QCOMPARE_LT(maxError,0.06);
 }
 
 QTEST_APPLESS_MAIN(TestInterfaceModel)

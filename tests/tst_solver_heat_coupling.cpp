@@ -267,6 +267,16 @@ bool runSolver(RModel &model, QString &errorMessage)
     return true;
 }
 
+QStringList heatWarnings;
+
+void collectHeatWarnings(const RMessage &message)
+{
+    if (message.contains("did not exchange the same heat"))
+    {
+        heatWarnings.append(message);
+    }
+}
+
 } // namespace
 
 class TestSolverHeatCoupling : public QObject
@@ -283,6 +293,10 @@ private slots:
     void transientRepeatedSolveAdvancesOneTimeStep_data();
     void transientRepeatedSolveAdvancesOneTimeStep();
     void transientCouplingDoesNotDependOnIterations();
+    void heatGivenToSolidIsKept_data();
+    void heatGivenToSolidIsKept();
+    void tooFewIterationsAreReported_data();
+    void tooFewIterationsAreReported();
 };
 
 void TestSolverHeatCoupling::fluidHeatSource()
@@ -551,6 +565,134 @@ void TestSolverHeatCoupling::transientCouplingDoesNotDependOnIterations()
                  qPrintable(QString("node %1: %2 K after 15 iterations per time step, %3 K after 30")
                             .arg(i).arg(temperature[0][i]).arg(temperature[1][i])));
     }
+}
+
+void TestSolverHeatCoupling::heatGivenToSolidIsKept_data()
+{
+    QTest::addColumn<bool>("inside");
+    QTest::addColumn<int>("approximation");
+    QTest::addColumn<double>("timeStepSize");
+
+    QTest::newRow("heated end") << false << int(R_TIME_MARCH_BACKWARD) << 1000.0;
+    QTest::newRow("heated volume") << true << int(R_TIME_MARCH_BACKWARD) << 1000.0;
+    // It diverged when the solid used temperature of the wall from the beginning of the time step too.
+    QTest::newRow("central difference") << false << int(R_TIME_MARCH_CENTRAL) << 1000.0;
+    QTest::newRow("central difference, shorter time step") << false << int(R_TIME_MARCH_CENTRAL) << 300.0;
+    QTest::newRow("forward difference") << true << int(R_TIME_MARCH_FORWARD) << 2.0;
+}
+
+//! Insulated slabs have all of the heat which was given to the solid. Both solvers read the condition, but the
+//! solid belongs only to one of them.
+void TestSolverHeatCoupling::heatGivenToSolidIsKept()
+{
+    QFETCH(bool,inside);
+    QFETCH(int,approximation);
+    QFETCH(double,timeStepSize);
+
+    const double heatRate = 1.0; // [W]
+    const uint nTimeSteps = 10;
+
+    RModel model = buildSlabs(true,false);
+    setVelocity(model,0.0);
+    model.getSurface(1).removeBoundaryCondition(R_BOUNDARY_CONDITION_TEMPERATURE);
+    model.getSurface(2).removeBoundaryCondition(R_BOUNDARY_CONDITION_TEMPERATURE);
+    RBoundaryCondition heat(R_BOUNDARY_CONDITION_HEAT);
+    heat.getComponent(heat.findComponentPosition(R_VARIABLE_HEAT)).add(0.0,heatRate);
+    if (inside)
+    {
+        model.getVolume(0).addBoundaryCondition(heat);
+    }
+    else
+    {
+        model.getSurface(1).addBoundaryCondition(heat);
+    }
+    setCoupledTasks(model,15);
+    setTransient(model,nTimeSteps,timeStepSize);
+    model.getTimeSolver().setTimeMarchApproximation(RTimeMarchApproximation(approximation));
+
+    QString errorMessage;
+    QVERIFY2(runSolver(model,errorMessage),errorMessage.toUtf8().constData());
+
+    double stored[2] = { 0.0, 0.0 };
+    for (uint i=0;i<2;i++)
+    {
+        const double capacity = (i == 0) ? 2700.0*900.0 : fluidDensity*fluidCapacity;
+        for (uint j=0;j<model.getVolume(i).size();j++)
+        {
+            const RElement &rElement = model.getElement(model.getVolume(i).get(j));
+            double volume = 0.0;
+            rElement.findVolume(model.getNodes(),volume);
+            for (uint k=0;k<rElement.size();k++)
+            {
+                stored[i] += capacity * volume * (nodeTemperature(model,rElement.getNodeId(k)) - RVariable::getInitValue(R_VARIABLE_TEMPERATURE)) / double(rElement.size());
+            }
+        }
+    }
+    const double expected = heatRate * nTimeSteps * timeStepSize;
+    qInfo("solid has %g J, fluid has %g J, given %g J",stored[0],stored[1],expected);
+    QCOMPARE_GT(stored[1],0.001*expected);
+    QCOMPARE_LT(std::fabs(stored[0] + stored[1] - expected),0.01*expected);
+}
+
+void TestSolverHeatCoupling::tooFewIterationsAreReported_data()
+{
+    QTest::addColumn<bool>("transient");
+    QTest::addColumn<double>("timeStepSize");
+    QTest::addColumn<uint>("nIterations");
+    QTest::addColumn<double>("cvgValue");
+    QTest::addColumn<QString>("expected");
+
+    const QString iterations("increase number of iterations");
+    const QString convergence("decrease convergence value");
+    QTest::newRow("transient, 1 iteration") << true << 1000.0 << 1u << 1.0e-9 << iterations;
+    QTest::newRow("transient, 2 iterations") << true << 1000.0 << 2u << 1.0e-9 << iterations;
+    // Heat differs only in the first time step, in which there is nearly none.
+    QTest::newRow("transient, 3 iterations") << true << 1000.0 << 3u << 1.0e-9 << QString();
+    QTest::newRow("transient, 15 iterations") << true << 1000.0 << 15u << 1.0e-9 << QString();
+    QTest::newRow("transient, loose convergence") << true << 1000.0 << 15u << 1.0e-1 << convergence;
+    QTest::newRow("steady, 1 iteration") << false << 0.0 << 1u << 1.0e-9 << iterations;
+    QTest::newRow("steady, 15 iterations") << false << 0.0 << 15u << 1.0e-9 << QString();
+    // Heat has not got through the solid yet.
+    QTest::newRow("transient, short time step") << true << 10.0 << 15u << 1.0e-9 << QString();
+}
+
+void TestSolverHeatCoupling::tooFewIterationsAreReported()
+{
+    QFETCH(bool,transient);
+    QFETCH(double,timeStepSize);
+    QFETCH(uint,nIterations);
+    QFETCH(double,cvgValue);
+    QFETCH(QString,expected);
+
+    RModel model = buildSlabs(true,false);
+    setVelocity(model,0.0);
+    if (transient)
+    {
+        setTransient(model,10,timeStepSize);
+    }
+    RProblemTaskItem root;
+    root.setNIterations(nIterations);
+    root.setCvgValue(cvgValue);
+    root.addChild(RProblemTaskItem(R_PROBLEM_FLUID_HEAT));
+    root.addChild(RProblemTaskItem(R_PROBLEM_HEAT));
+    model.setProblemTaskTree(root);
+
+    heatWarnings.clear();
+    const RLogHandler logHandler = RLogger::getInstance().getLogHandler();
+    RLogger::getInstance().flush();
+    RLogger::getInstance().setLogHandler(collectHeatWarnings);
+    QString errorMessage;
+    const bool success = runSolver(model,errorMessage);
+    RLogger::getInstance().flush();
+    RLogger::getInstance().setLogHandler(logHandler);
+    QVERIFY2(success,errorMessage.toUtf8().constData());
+
+    if (!heatWarnings.isEmpty())
+    {
+        qInfo("%s",heatWarnings.first().trimmed().toUtf8().constData());
+    }
+    QCOMPARE(heatWarnings.size(),expected.isEmpty() ? 0 : 1);
+    QVERIFY(expected.isEmpty() || heatWarnings.first().contains(expected));
 }
 
 QTEST_APPLESS_MAIN(TestSolverHeatCoupling)

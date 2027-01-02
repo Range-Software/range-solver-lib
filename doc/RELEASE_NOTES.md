@@ -69,16 +69,32 @@
   - the interface is kept about three elements thick by compression along its normal
   - volume of each fluid follows the flow through boundaries, also when the computed flow is not
     exactly divergence free
+  - `findCurvature()` fits a quadratic function to the distance from the interface around each node.
+    Curvature of cylinders and spheres is within 3 % with 8 elements per radius
+  - curvature can be found also only from points where the middle of the interface crosses edges.
+    Outer layers of a moving interface stay behind its middle, and curvature with them, which slows
+    down waves. `RSolverFluid` uses a mean of both ways for fluids of similar density. Under a gas,
+    where the first one is accurate enough, it stays alone
   - only linear tetrahedra are supported, and the fraction has to be given where fluid enters
 - **RSolverFluid** computes flow of two immiscible fluids. It is selected by
   `RFluidSetup::setInterfaceTracking()`:
   - the two fluids are found from materials of volumes, which say where each of them is at the
-    beginning. Flow has to be transient and laminar, and surface tension is not included
-  - heat transfer in fluids and contaminant dispersion are refused with an error, as they would use the
-    material a volume had at the beginning
+    beginning. Flow has to be transient and laminar
+  - surface tension given by `RFluidSetup::setSurfaceTension()` is a force spread over the interface,
+    which pressure can balance exactly where curvature is constant.
+  - the interface is perpendicular to walls, or has the angle given by the new boundary condition
+    `R_BOUNDARY_CONDITION_CONTACT_ANGLE`, measured in the denser fluid. It can change in time
+  - contact angle sets the direction of the interface where it touches the wall, whatever its thickness
+    there is. Nodes on the wall itself have a small weight, because the interface keeps its old angle on
+    them while a drop moves
+  - contaminant dispersion is refused with an error, as it would use the material a volume had at the
+    beginning
   - the interface moves in every pass. Density of an element is the mean of both fluids, viscosity
     the mean of their resistances `1/mu`, and weight is the one which pressure can balance, so layers at
     rest do not move
+  - elements are divided where the middle of the interface passes through, see `findSharpFraction()`.
+    Density spread over the thickness of the interface would slow down waves between fluids of similar
+    density. Under a gas, where it does not matter, density stays spread
   - *Pressure (implicit)* follows the weight of both fluids above each point of the opening
   - fluid which enters through an opening is the one which was there at the beginning, or the one given
     by the new boundary condition `R_BOUNDARY_CONDITION_VOLUME_FRACTION`, which can change in time
@@ -87,9 +103,21 @@
   - volume fraction of the denser fluid is stored on nodes as `R_VARIABLE_VOF` and recovered on restart.
     Its change is included in the convergence test and in the convergence file, and volumes of
     both fluids are logged
-  - a warning is shown when the time step is too long for waves on the interface
+  - a warning is shown when the time step is too long for waves on the interface, driven
+    by gravity or by surface tension
+- **RSolverFluidHeat** computes heat transfer in two fluids with a moving interface:
+  - capacity of an element is divided between the fluids by their volume. Conductivity across the
+    interface is the one of layers of both fluids, along it the one of both fluids next to each other
+  - nodes on the interface start with the temperature which keeps heat of both fluids
+  - `balanceHeat()` returns heat which the fluids lose or gain only because the interface passes nodes.
+    Hot water falling into cold air lost 3.4 % of its heat without it, and 0.3 % with it
+  - density, viscosity and thermal properties of both fluids follow the computed temperature
+- **RFluidPair** new class finds the two fluids in volumes of a model and how the interface divides
+  elements. Volumes have the same fluid if all properties needed by the solved problems are the same
 - Added unit tests `tst_interface_model` and `tst_solver_fluid_interface`, which compares a collapsing
-  column of water with measurements of Martin and Moyce (1952)
+  column of water with measurements of Martin and Moyce (1952), and
+  cylindrical and round drops, drops on walls with given contact angles and waves on the interface
+  with theory
 
 #### Model records
 
@@ -110,6 +138,22 @@
   in all directions, such as in a uniformly heated part held on all sides. They could be NaN, the
   square root of a negative rounding error, and the solution could then fail with
   `Condition failed 'minDisplayValue <= maxDisplayValue'`
+- **RSolverFluidHeat** shares the computed temperature of elements, and properties of the fluid follow it.
+  Only the initial temperature was shared, so density in `RSolverFluid` never changed and the flow was
+  not buoyant. A restarted analysis starts with temperature of the last results. Flow in a cavity with
+  a hot and a cold wall agrees with published results (de Vahl Davis, 1983) within 2 %
+- **RSolverFluidHeat** computes only fluids, see new `findComputableElements()`. Solid volumes and faces with a
+  heat condition were included too. Their nodes had no equation, and their temperature became zero or the solid
+  was solved twice
+- **RSolverFluidHeat** keeps the temperature which coupled walls had at the beginning of a time step. Repeated
+  solves of the step replaced it, so fluid at walls was heated without taking the heat from the solid. Heat
+  of a solid and two fluids is now kept within 0.5 %, the error was 11 % in the same test
+- **RSolverHeat** takes heat of the fluid at the temperature which the wall has at the end of the time step, with
+  all time march approximations. With central and forward difference the solid used the temperature from the
+  beginning of the step too, so it never gave the heat which the fluid took, and central difference diverged
+- **RSolverFluidHeat** warns when heat given by the solid and heat taken by the fluid differ by more than 1 %
+  in two time steps in a row, in the last one or in a steady-state analysis. New
+  `RSolverGeneric::finishTimeStep()` is called once all tasks of a time step are finished
 - **RSolverHeat** natural convection agrees with the exact solution of a cooled column:
   - gravity is scaled with the model. Heat transfer coefficient was correct only for models with the largest
     dimension of 1 m. It was 56 % of the correct one at 10 cm, and too large above 1 m

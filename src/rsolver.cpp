@@ -20,8 +20,21 @@ void RSolver::_init()
 {
     this->checkProblemTypes();
 
-    this->sharedData.addData("element-temperature",RRVector(this->pModel->getNElements(),RVariable::getInitValue(R_VARIABLE_TEMPERATURE)));
     RProblemTypeMask problemTypeMask = this->pModel->getProblemTaskTree().getProblemTypeMask();
+
+    RRVector elementTemperature(this->pModel->getNElements(),RVariable::getInitValue(R_VARIABLE_TEMPERATURE));
+    const uint temperaturePosition = this->pModel->findVariable(R_VARIABLE_TEMPERATURE);
+    if ((problemTypeMask & R_PROBLEM_FLUID_HEAT) && this->pModel->getProblemSetup().getRestart() && temperaturePosition != RConstants::eod)
+    {
+        // Flow is computed before heat. Without temperature of the last results it would start
+        // with density of a cold fluid.
+        const RVariable &temperature = this->pModel->getVariable(temperaturePosition);
+        if (temperature.getApplyType() == R_VARIABLE_APPLY_NODE && temperature.getNValues() == this->pModel->getNNodes())
+        {
+            this->pModel->convertNodeToElementVector(temperature.getValues(0),elementTemperature);
+        }
+    }
+    this->sharedData.addData("element-temperature",elementTemperature);
 
     std::vector<RProblemType> problemTypes = RProblem::getTypes(problemTypeMask);
     for (uint i=0;i<problemTypes.size();i++)
@@ -167,14 +180,11 @@ void RSolver::checkProblemTypes() const
         return;
     }
     const RProblemTypeMask problemTypeMask = this->pModel->getProblemTaskTree().getProblemTypeMask();
-    for (RProblemType problemType : { R_PROBLEM_FLUID_HEAT, R_PROBLEM_FLUID_PARTICLE })
+    if (problemTypeMask & R_PROBLEM_FLUID_PARTICLE)
     {
-        if (problemTypeMask & problemType)
-        {
-            throw RError(RError::Type::Application,R_ERROR_REF,
-                         "Problem type \'%s\' can not be solved when interface of two fluids is tracked.",
-                         RProblem::getName(problemType).toUtf8().constData());
-        }
+        throw RError(RError::Type::Application,R_ERROR_REF,
+                     "Problem type \'%s\' can not be solved when interface of two fluids is tracked.",
+                     RProblem::getName(R_PROBLEM_FLUID_PARTICLE).toUtf8().constData());
     }
 }
 
@@ -196,6 +206,15 @@ void RSolver::runSingle()
 {
     const RProblemTaskItem &taskTree = this->pModel->getProblemTaskTree();
     this->runProblemTask(taskTree,0,taskTree.getCvgValue());
+
+    if (RApplicationState::getInstance().getStateType() == R_APPLICATION_STATE_STOP)
+    {
+        return;
+    }
+    for (auto iter=this->solversExecutionCount.constBegin();iter!=this->solversExecutionCount.constEnd();++iter)
+    {
+        this->solvers[iter.key()]->finishTimeStep();
+    }
 }
 
 bool RSolver::runProblemTask(const RProblemTaskItem &problemTaskItem, uint taskIteration, double cvgValue)

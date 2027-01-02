@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <map>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -203,6 +204,7 @@ const double RSolverFluid::pseudoCourantNumber = 5.0;
 const double RSolverFluid::maxInterfaceChange = 1.0e-3;
 
 const double RSolverFluid::maxInterfaceStepRatio = 0.3;
+const double RSolverFluid::maxCapillaryStepRatio = 5.0;
 
 const double RSolverFluid::minRelaxation = 0.1;
 const double RSolverFluid::relaxationCutFactor = 0.5;
@@ -231,7 +233,6 @@ RSolverFluid::RSolverFluid(RModel *pModel, const QString &modelFileName, const Q
     , residualMax(0.0)
     , pseudoTimeDamping(0.0)
     , relaxation(1.0)
-    , fluidVolumes{0,0}
     , interfaceTimeStep(RConstants::eod)
     , fluidVolume{0.0,0.0}
     , longInterfaceStepReported(false)
@@ -1929,11 +1930,19 @@ bool RSolverFluid::tracksInterface() const
     return this->pModel->getProblemSetup().getFluidSetup().getInterfaceTracking();
 }
 
-//! Return property of a material, zero if it has none.
-static double findMaterialValue(const RMaterial &material, RMaterialProperty::Type propertyType, double temperature)
+//! Volume fraction of an interface which is half as thick.
+static double findThinFraction(double fraction)
 {
-    const uint position = material.findPosition(propertyType);
-    return (position == material.size()) ? 0.0 : material.get(position).get(temperature);
+    const double f = std::clamp(fraction,0.0,1.0);
+    return f*f / (f*f + (1.0 - f)*(1.0 - f));
+}
+
+//! How much an element through which the interface passes is divided between the fluids, from
+//! 0 to 1. Thickness of the interface does not matter under a gas, which has almost no
+//! inertia. Dividing would only make forces on it jump when the interface passes nodes.
+static double findDivision(double density1, double density2)
+{
+    return std::clamp((density2 / density1 - 0.002) / 0.018,0.0,1.0);
 }
 
 void RSolverFluid::initializeInterface()
@@ -1947,57 +1956,28 @@ void RSolverFluid::initializeInterface()
         throw RError(RError::Type::Application,R_ERROR_REF,"Interface of two fluids can not be tracked in a turbulent flow.");
     }
 
-    // Volumes with the same density and viscosity have the same fluid.
-    typedef struct { uint volumeID; double density; double viscosity; } Fluid;
-    std::vector<Fluid> fluids;
-    std::vector<uint> volumeFluids(this->pModel->getNVolumes(),0);
-    for (uint i=0;i<this->pModel->getNVolumes();i++)
-    {
-        const RVolume &rVolume = this->pModel->getVolume(i);
-        if (rVolume.size() == 0 || !this->computableElements[rVolume.get(0)])
-        {
-            continue;
-        }
-        const double temperature = this->elementTemperature[rVolume.get(0)];
-        const Fluid fluid = { i,
-                              findMaterialValue(rVolume.getMaterial(),RMaterialProperty::Density,temperature),
-                              findMaterialValue(rVolume.getMaterial(),RMaterialProperty::DynamicViscosity,temperature) };
-        uint position = 0;
-        while (position < fluids.size() &&
-               (fluids[position].density != fluid.density || fluids[position].viscosity != fluid.viscosity))
-        {
-            position++;
-        }
-        if (position == fluids.size())
-        {
-            fluids.push_back(fluid);
-        }
-        volumeFluids[i] = position;
-    }
-    if (fluids.size() != 2)
-    {
-        throw RError(RError::Type::Application,R_ERROR_REF,
-                     "Interface can be tracked only between two fluids, but volumes of the model have %u.",uint(fluids.size()));
-    }
-    const uint denser = (fluids[0].density >= fluids[1].density) ? 0 : 1;
-    this->fluidVolumes[0] = fluids[denser].volumeID;
-    this->fluidVolumes[1] = fluids[1-denser].volumeID;
-
-    RRVector elementFraction(this->pModel->getNElements());
-    elementFraction.fill(0.0);
-    for (uint i=0;i<this->pModel->getNVolumes();i++)
-    {
-        const RVolume &rVolume = this->pModel->getVolume(i);
-        for (uint j=0;j<rVolume.size();j++)
-        {
-            elementFraction[rVolume.get(j)] = (volumeFluids[i] == denser) ? 1.0 : 0.0;
-        }
-    }
+    this->fluidPair.find(*this->pModel,this->computableElements);
+    const RRVector &elementFraction = this->fluidPair.getElementFraction();
 
     this->interfaceModel.meshChanged();
     this->interfaceModel.initialize({ *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity },elementFraction);
     this->nodeInitialFraction = this->interfaceModel.getNodeFraction();
     this->findSlidingNodes();
+    if (this->findSurfaceTension() > 0.0)
+    {
+        this->interfaceModel.formProfile({ *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity },elementFraction);
+    }
+    else
+    {
+        for (uint i=0;i<this->pModel->getNSurfaces();i++)
+        {
+            if (this->pModel->getSurface(i).hasBoundaryCondition(R_BOUNDARY_CONDITION_CONTACT_ANGLE))
+            {
+                RLogger::warning("Contact angle is not used because surface tension is zero.\n");
+                break;
+            }
+        }
+    }
 
     // A restarted analysis and a changed mesh continue from the results.
     if (!this->firstRun && this->pModel->findVariable(R_VARIABLE_VOF) != RConstants::eod)
@@ -2016,6 +1996,7 @@ void RSolverFluid::checkInterfaceTimeStep()
         return;
     }
     const double dt = this->pModel->getTimeSolver().getCurrentTimeStepSize();
+    const double surfaceTension = this->findSurfaceTension();
     double ratio = 0.0;
     for (uint i=0;i<this->pModel->getNElements();i++)
     {
@@ -2026,13 +2007,22 @@ void RSolverFluid::checkInterfaceTimeStep()
         const double g = std::sqrt(std::pow(this->elementGravity.x[i],2) +
                                    std::pow(this->elementGravity.y[i],2) +
                                    std::pow(this->elementGravity.z[i],2));
-        ratio = std::max(ratio,dt * std::sqrt(g / this->elementScales[i]));
+        ratio = std::max(ratio,dt * std::sqrt(g / this->elementScales[i]) / RSolverFluid::maxInterfaceStepRatio);
+
+        if (surfaceTension > 0.0)
+        {
+            const double t = this->elementTemperature[i];
+            const double density = RFluidPair::findMaterialValue(this->fluidPair.getDenser(*this->pModel),RMaterialProperty::Density,t)
+                                 + RFluidPair::findMaterialValue(this->fluidPair.getLighter(*this->pModel),RMaterialProperty::Density,t);
+            ratio = std::max(ratio,dt * std::sqrt(4.0 * RConstants::pi * surfaceTension / (density * std::pow(this->elementScales[i],3)))
+                                      / RSolverFluid::maxCapillaryStepRatio);
+        }
     }
-    if (ratio > RSolverFluid::maxInterfaceStepRatio)
+    if (ratio > 1.0)
     {
         RLogger::warning("Time step is too long for waves on the interface between fluids. "
                          "Solution may not converge, time step should be %g times shorter.\n",
-                         ratio / RSolverFluid::maxInterfaceStepRatio);
+                         ratio);
         this->longInterfaceStepReported = true;
     }
 }
@@ -2122,6 +2112,123 @@ void RSolverFluid::findSlidingNodes()
             }
         }
     }
+}
+
+void RSolverFluid::findContactWalls()
+{
+    typedef struct { uint count; RR3Vector inner; } Side;
+    typedef std::array<uint,3> Face;
+    const auto findFace = [](uint n1, uint n2, uint n3)
+    {
+        Face face = { n1, n2, n3 };
+        std::sort(face.begin(),face.end());
+        return face;
+    };
+
+    // Side of walls on which the fluid is.
+    std::map<Face,Side> faces;
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        if (!rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL) &&
+            !rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL_FRICTIONLESS))
+        {
+            if (rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_CONTACT_ANGLE) && this->pModel->getTimeSolver().getCurrentTimeStep() == 0)
+            {
+                RLogger::warning("Contact angle on surface \'%s\' is not used because the surface is not a wall.\n",
+                                 rSurface.getName().toUtf8().constData());
+            }
+            continue;
+        }
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const RElement &rElement = this->pModel->getElement(rSurface.get(j));
+            if (rElement.size() == 3)
+            {
+                faces[findFace(rElement.getNodeId(0),rElement.getNodeId(1),rElement.getNodeId(2))] = { 0, RR3Vector(0.0,0.0,0.0) };
+            }
+        }
+    }
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        const RElement &rElement = this->pModel->getElement(i);
+        if (!this->computableElements[i] || rElement.getType() != R_ELEMENT_TETRA1)
+        {
+            continue;
+        }
+        for (uint j=0;j<4;j++)
+        {
+            const auto iter = faces.find(findFace(rElement.getNodeId((j+1)%4),rElement.getNodeId((j+2)%4),rElement.getNodeId((j+3)%4)));
+            if (iter != faces.end())
+            {
+                const RNode &rNode = this->pModel->getNode(rElement.getNodeId(j));
+                iter->second.count++;
+                iter->second.inner = RR3Vector(rNode.getX(),rNode.getY(),rNode.getZ());
+            }
+        }
+    }
+
+    std::vector<RInterfaceModel::Wall> walls;
+    for (uint i=0;i<this->pModel->getNSurfaces();i++)
+    {
+        const RSurface &rSurface = this->pModel->getSurface(i);
+        if (!rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL) &&
+            !rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_WALL_FRICTIONLESS))
+        {
+            continue;
+        }
+        double angle = 90.0;
+        if (rSurface.hasBoundaryCondition(R_BOUNDARY_CONDITION_CONTACT_ANGLE))
+        {
+            const RBoundaryCondition &bc = rSurface.getBoundaryCondition(R_BOUNDARY_CONDITION_CONTACT_ANGLE);
+            const uint position = bc.findComponentPosition(R_VARIABLE_CONTACT_ANGLE);
+            if (position != RConstants::eod)
+            {
+                angle = bc.getComponent(position).get(this->pModel->getTimeSolver().getCurrentTime());
+            }
+            if (!(angle >= 0.0 && angle <= 180.0))
+            {
+                throw RError(RError::Type::Application,R_ERROR_REF,
+                             "Contact angle on surface \'%s\' is %g degrees, but it has to be from 0 to 180.",
+                             rSurface.getName().toUtf8().constData(),angle);
+            }
+        }
+        for (uint j=0;j<rSurface.size();j++)
+        {
+            const RElement &rElement = this->pModel->getElement(rSurface.get(j));
+            if (rElement.size() != 3)
+            {
+                continue;
+            }
+            const Side &side = faces[findFace(rElement.getNodeId(0),rElement.getNodeId(1),rElement.getNodeId(2))];
+            if (side.count == 0)
+            {
+                continue;
+            }
+            RR3Vector normal;
+            rElement.findNormal(this->pModel->getNodes(),normal[0],normal[1],normal[2]);
+            const RNode &rNode = this->pModel->getNode(rElement.getNodeId(0));
+            if (normal[0] * (side.inner[0] - rNode.getX()) +
+                normal[1] * (side.inner[1] - rNode.getY()) +
+                normal[2] * (side.inner[2] - rNode.getZ()) > 0.0)
+            {
+                normal *= -1.0;
+            }
+            // A wall inside of the fluid has no outer side.
+            const double cosAngle = (side.count == 1) ? std::cos(angle * RConstants::pi / 180.0) : 0.0;
+            for (uint k=0;k<3;k++)
+            {
+                walls.push_back({ rElement.getNodeId(k), normal, cosAngle });
+            }
+        }
+    }
+    this->interfaceModel.setWalls(walls,this->pModel->getNNodes());
+}
+
+double RSolverFluid::findSurfaceTension() const
+{
+    return this->pModel->getProblemSetup().getFluidSetup().getSurfaceTension()
+         * this->scales.getKilogram() / std::pow(this->scales.getSecond(),2);
 }
 
 void RSolverFluid::findInterfaceVelocity(RSolverCartesianVector<RRVector> &velocity) const
@@ -2291,6 +2398,10 @@ void RSolverFluid::moveInterface()
     if (this->taskIteration == 0)
     {
         this->checkInterfaceTimeStep();
+        if (this->findSurfaceTension() > 0.0)
+        {
+            this->findContactWalls();
+        }
     }
 
     RSolverCartesianVector<RRVector> interfaceVelocity;
@@ -2302,6 +2413,25 @@ void RSolverFluid::moveInterface()
 
     const RInterfaceModel::Flow flow = { *this->pModel, this->computableElements, this->shapeDerivations, this->nodeVelocity, &interfaceVelocity };
     this->interfaceModel.solve(flow,rTimeSolver.getCurrentTimeStepSize(),inflowNodes,inflowFraction);
+    if (this->findSurfaceTension() > 0.0)
+    {
+        // Inertia of a fluid similar to the other one calms the interface, so its curvature can
+        // follow waves faster than under a gas.
+        double t = 0.0;
+        uint nElements = 0;
+        for (uint i=0;i<this->pModel->getNElements();i++)
+        {
+            if (this->computableElements[i] && R_ELEMENT_TYPE_IS_VOLUME(this->pModel->getElement(i).getType()))
+            {
+                t += this->elementTemperature[i];
+                nElements++;
+            }
+        }
+        t /= double(std::max(nElements,1u));
+        const double density1 = RFluidPair::findMaterialValue(this->fluidPair.getDenser(*this->pModel),RMaterialProperty::Density,t);
+        const double density2 = RFluidPair::findMaterialValue(this->fluidPair.getLighter(*this->pModel),RMaterialProperty::Density,t);
+        this->interfaceModel.findCurvature(flow,0.5 * findDivision(density1,density2),this->nodeCurvature);
+    }
 
     const double volumeScale = std::pow(this->scales.getMetre(),3);
     double totalVolume = 0.0;
@@ -2319,14 +2449,18 @@ void RSolverFluid::moveInterface()
 
 void RSolverFluid::mixFluids()
 {
-    const RRVector &fraction = this->interfaceModel.getNodeFraction();
-    const RMaterial &denser = this->pModel->getVolume(this->fluidVolumes[0]).getMaterial();
-    const RMaterial &lighter = this->pModel->getVolume(this->fluidVolumes[1]).getMaterial();
+    const RRVector &nodeFraction = this->interfaceModel.getNodeFraction();
+    RRVector sharpFraction;
+    RFluidPair::findSharpFraction(*this->pModel,this->computableElements,nodeFraction,sharpFraction);
+    const RMaterial &denser = this->fluidPair.getDenser(*this->pModel);
+    const RMaterial &lighter = this->fluidPair.getLighter(*this->pModel);
 
     if (this->taskIteration == 0 || this->meshChanged)
     {
         this->elementUniformGravity = this->elementGravity;
     }
+
+    const double surfaceTension = this->findSurfaceTension();
 
     for (uint i=0;i<this->pModel->getNElements();i++)
     {
@@ -2335,37 +2469,76 @@ void RSolverFluid::mixFluids()
         {
             continue;
         }
+        const RR3Vector g(this->elementUniformGravity.x[i],
+                          this->elementUniformGravity.y[i],
+                          this->elementUniformGravity.z[i]);
+
+        const double t = this->elementTemperature[i];
+        const double density1 = RFluidPair::findMaterialValue(denser,RMaterialProperty::Density,t);
+        const double density2 = RFluidPair::findMaterialValue(lighter,RMaterialProperty::Density,t);
+
+        // The interface is several elements thick when it moves, but density spread like that
+        // slows down its waves, the more the closer densities of the fluids are. Element through
+        // which the middle of the interface passes is therefore divided there. Others have only
+        // one fluid.
+        const double division = findDivision(density1,density2);
+        double meanFraction = 0.0;
         double f = 0.0;
+        double sum[2] = { 0.0, 0.0 };
         for (uint j=0;j<rElement.size();j++)
         {
-            f += fraction[rElement.getNodeId(j)] / double(rElement.size());
+            const double distance = RFluidPair::findInterfaceDistance(nodeFraction[rElement.getNodeId(j)]);
+            meanFraction += nodeFraction[rElement.getNodeId(j)] / double(rElement.size());
+            f += sharpFraction[rElement.getNodeId(j)] / double(rElement.size());
+            sum[(distance >= 0.0) ? 0 : 1] += std::fabs(distance);
         }
-        const double t = this->elementTemperature[i];
-        const double density1 = findMaterialValue(denser,RMaterialProperty::Density,t);
-        const double density2 = findMaterialValue(lighter,RMaterialProperty::Density,t);
+        // Potential of gravity where the interface crosses lines between nodes.
+        double crossing = 0.0;
+        uint nCrossings = 0;
+        for (uint j=0;j<rElement.size();j++)
+        {
+            const double distance1 = RFluidPair::findInterfaceDistance(nodeFraction[rElement.getNodeId(j)]);
+            for (uint k=0;k<rElement.size();k++)
+            {
+                const double distance2 = RFluidPair::findInterfaceDistance(nodeFraction[rElement.getNodeId(k)]);
+                if (distance1 >= 0.0 && distance2 < 0.0)
+                {
+                    const RNode &rNode1 = this->pModel->getNode(rElement.getNodeId(j));
+                    const RNode &rNode2 = this->pModel->getNode(rElement.getNodeId(k));
+                    const double t = distance1 / (distance1 - distance2);
+                    crossing += g[0] * ((1.0 - t) * rNode1.getX() + t * rNode2.getX())
+                              + g[1] * ((1.0 - t) * rNode1.getY() + t * rNode2.getY())
+                              + g[2] * ((1.0 - t) * rNode1.getZ() + t * rNode2.getZ());
+                    nCrossings++;
+                }
+            }
+        }
+        if (nCrossings > 0)
+        {
+            f = sum[0] / (sum[0] + sum[1]);
+            crossing /= double(nCrossings);
+        }
+        const double sharpDensity = f * density1 + (1.0 - f) * density2;
+        const double meanDensity = meanFraction * density1 + (1.0 - meanFraction) * density2;
+        f = division * f + (1.0 - division) * meanFraction;
         this->elementDensity[i] = f * density1 + (1.0 - f) * density2;
 
         // Layers of both fluids in the element have the same shear stress, what adds up is
         // their deformation. Mean viscosity would slow down flow along the interface.
-        const double viscosity1 = findMaterialValue(denser,RMaterialProperty::DynamicViscosity,t);
-        const double viscosity2 = findMaterialValue(lighter,RMaterialProperty::DynamicViscosity,t);
+        const double viscosity1 = RFluidPair::findMaterialValue(denser,RMaterialProperty::DynamicViscosity,t);
+        const double viscosity2 = RFluidPair::findMaterialValue(lighter,RMaterialProperty::DynamicViscosity,t);
         const double viscosityWeight = f * viscosity2 + (1.0 - f) * viscosity1;
         this->elementViscosity[i] = (viscosityWeight > 0.0) ? viscosity1 * viscosity2 / viscosityWeight : 0.0;
 
         // Weight of mean density could not be balanced by pressure, which is linear in
         // the element, and layers at rest would start to move. Weight is therefore the
-        // gradient of pressure which a column of the fluid has on nodes. It is
-        // the same where density does not change.
-        const RR3Vector g(this->elementUniformGravity.x[i],
-                          this->elementUniformGravity.y[i],
-                          this->elementUniformGravity.z[i]);
-        double centre[3] = { 0.0, 0.0, 0.0 };
+        // gradient of pressure which a column of the fluid has on nodes. Where the interface
+        // passes through, both fluids have zero pressure on it.
+        double centre = 0.0;
         for (uint j=0;j<rElement.size();j++)
         {
             const RNode &rNode = this->pModel->getNode(rElement.getNodeId(j));
-            centre[0] += rNode.getX() / double(rElement.size());
-            centre[1] += rNode.getY() / double(rElement.size());
-            centre[2] += rNode.getZ() / double(rElement.size());
+            centre += (g[0] * rNode.getX() + g[1] * rNode.getY() + g[2] * rNode.getZ()) / double(rElement.size());
         }
         const RRMatrix &B = this->shapeDerivations[i]->getDerivative(0);
         double weight[3] = { 0.0, 0.0, 0.0 };
@@ -2373,14 +2546,35 @@ void RSolverFluid::mixFluids()
         {
             const uint nodeID = rElement.getNodeId(j);
             const RNode &rNode = this->pModel->getNode(nodeID);
-            const double density = fraction[nodeID] * density1 + (1.0 - fraction[nodeID]) * density2;
-            const double pressure = 0.5 * (this->elementDensity[i] + density)
-                                  * (g[0] * (rNode.getX() - centre[0]) +
-                                     g[1] * (rNode.getY() - centre[1]) +
-                                     g[2] * (rNode.getZ() - centre[2]));
+            const double potential = g[0] * rNode.getX() + g[1] * rNode.getY() + g[2] * rNode.getZ();
+            const double nodeDensity = nodeFraction[nodeID] * density1 + (1.0 - nodeFraction[nodeID]) * density2;
+            const double sharpNodeDensity = sharpFraction[nodeID] * density1 + (1.0 - sharpFraction[nodeID]) * density2;
+            const double meanPressure = 0.5 * (meanDensity + nodeDensity) * (potential - centre);
+            const double sharpPressure = (nCrossings > 0) ? sharpNodeDensity * (potential - crossing)
+                                                          : 0.5 * (sharpDensity + sharpNodeDensity) * (potential - centre);
+            const double pressure = division * sharpPressure + (1.0 - division) * meanPressure;
             for (uint k=0;k<3;k++)
             {
                 weight[k] += B[j][k] * pressure;
+            }
+        }
+        if (surfaceTension > 0.0)
+        {
+            // Pull of the interface spread over its thickness. Pressure balances it exactly
+            // where curvature is the same, because volume fraction is linear as pressure is.
+            double curvature = 0.0;
+            for (uint j=0;j<rElement.size();j++)
+            {
+                curvature += this->nodeCurvature[rElement.getNodeId(j)] / double(rElement.size());
+            }
+            for (uint j=0;j<rElement.size();j++)
+            {
+                const double nodeValue = nodeFraction[rElement.getNodeId(j)];
+                const double fraction = division * findThinFraction(nodeValue) + (1.0 - division) * nodeValue;
+                for (uint k=0;k<3;k++)
+                {
+                    weight[k] += surfaceTension * curvature * B[j][k] * fraction;
+                }
             }
         }
         this->elementGravity.x[i] = weight[0] / this->elementDensity[i];
@@ -2394,9 +2588,11 @@ void RSolverFluid::computeDensityHead()
     this->nodeDensityHead.resize(this->pModel->getNNodes());
     this->nodeDensityHead.fill(0.0);
 
-    const RRVector &fraction = this->interfaceModel.getNodeFraction();
-    const RMaterial &denser = this->pModel->getVolume(this->fluidVolumes[0]).getMaterial();
-    const RMaterial &lighter = this->pModel->getVolume(this->fluidVolumes[1]).getMaterial();
+    const RRVector &nodeFraction = this->interfaceModel.getNodeFraction();
+    RRVector sharpFraction;
+    RFluidPair::findSharpFraction(*this->pModel,this->computableElements,nodeFraction,sharpFraction);
+    const RMaterial &denser = this->fluidPair.getDenser(*this->pModel);
+    const RMaterial &lighter = this->fluidPair.getLighter(*this->pModel);
 
     for (uint i=0;i<this->pModel->getNSurfaces();i++)
     {
@@ -2406,8 +2602,9 @@ void RSolverFluid::computeDensityHead()
             continue;
         }
         const double t = this->elementTemperature[rSurface.get(0)];
-        const double density1 = findMaterialValue(denser,RMaterialProperty::Density,t);
-        const double density2 = findMaterialValue(lighter,RMaterialProperty::Density,t);
+        const double density1 = RFluidPair::findMaterialValue(denser,RMaterialProperty::Density,t);
+        const double density2 = RFluidPair::findMaterialValue(lighter,RMaterialProperty::Density,t);
+        const double division = findDivision(density1,density2);
 
         std::vector<uint> nodes;
         for (uint j=0;j<rSurface.size();j++)
@@ -2431,26 +2628,46 @@ void RSolverFluid::computeDensityHead()
         double head = 0.0;
         double lastDepth = 0.0;
         double lastDensity = -1.0;
+        double lastSharpDensity = 0.0;
+        double lastDistance = 0.0;
         size_t first = 0;
         while (first < nodes.size())
         {
             const double depth = this->freePressureNodeHeight[nodes[first]];
             size_t last = first;
             double density = 0.0;
+            double sharpDensity = 0.0;
+            double distance = 0.0;
             while (last < nodes.size() && this->freePressureNodeHeight[nodes[last]] <= depth + tolerance)
             {
-                const double f = fraction[nodes[last]];
+                const double f = nodeFraction[nodes[last]];
+                const double sharp = sharpFraction[nodes[last]];
                 density += f * density1 + (1.0 - f) * density2;
+                sharpDensity += sharp * density1 + (1.0 - sharp) * density2;
+                distance += RFluidPair::findInterfaceDistance(nodeFraction[nodes[last]]);
                 last++;
             }
             density /= double(last - first);
-            head += 0.5 * (density + ((lastDensity < 0.0) ? density : lastDensity)) * (depth - lastDepth);
+            sharpDensity /= double(last - first);
+            distance /= double(last - first);
+            if (lastDensity < 0.0)
+            {
+                lastDensity = density;
+                lastSharpDensity = sharpDensity;
+                lastDistance = distance;
+            }
+            // Part of the way which is in the fluid of the last nodes.
+            const double part = ((distance >= 0.0) != (lastDistance >= 0.0)) ? lastDistance / (lastDistance - distance) : 0.5;
+            head += (division * (part * lastSharpDensity + (1.0 - part) * sharpDensity)
+                   + (1.0 - division) * 0.5 * (lastDensity + density)) * (depth - lastDepth);
             for (;first<last;first++)
             {
                 this->nodeDensityHead[nodes[first]] = head;
             }
             lastDepth = depth;
             lastDensity = density;
+            lastSharpDensity = sharpDensity;
+            lastDistance = distance;
         }
     }
 }

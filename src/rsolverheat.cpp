@@ -9,6 +9,7 @@
 #include "rmatrixsolver.h"
 
 const QString RSolverHeat::solidNodeTemperatureKey("solid-node-temperature");
+const QString RSolverHeat::solidWallHeatFluxKey("solid-wall-heat-flux");
 
 RSolverHeat::RSolverHeat(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData)
     : RSolverGeneric(pModel,modelFileName,convergenceFileName,sharedData)
@@ -78,6 +79,24 @@ void RSolverHeat::storeSharedData()
     RRVector temperature(this->nodeTemperature);
     temperature *= 1.0 / this->scales.findScaleFactor(R_VARIABLE_TEMPERATURE);
     this->pSharedData->addData(RSolverHeat::solidNodeTemperatureKey,temperature);
+
+    RRVector heatFlux(this->pModel->getNElements(),0.0);
+    const double heatFluxScale = this->scales.findScaleFactor(R_VARIABLE_HEAT_FLUX);
+    for (uint i=0;i<this->pModel->getNElements();i++)
+    {
+        double htc = 0.0;
+        double htt = 0.0;
+        if (!this->computableElements[i] || !this->findFluidWall(i,htc,htt))
+        {
+            continue;
+        }
+        const RElement &rElement = this->pModel->getElement(i);
+        for (uint j=0;j<rElement.size();j++)
+        {
+            heatFlux[i] += htc * (this->nodeTemperature[rElement.getNodeId(j)] - htt) / (double(rElement.size()) * heatFluxScale);
+        }
+    }
+    this->pSharedData->addData(RSolverHeat::solidWallHeatFluxKey,heatFlux);
 }
 
 void RSolverHeat::recoverSharedData()
@@ -287,6 +306,7 @@ void RSolverHeat::recover()
 void RSolverHeat::prepare()
 {
     const bool timeSolverEnabled = this->pModel->getTimeSolver().getEnabled();
+    const double timeStepSize = this->pModel->getTimeSolver().getCurrentTimeStepSize();
 
     RBVector temperatureSetValues;
     RBVector heatSetValues;
@@ -546,6 +566,13 @@ void RSolverHeat::prepare()
                 // Temperature from which the solve starts. Results contain the same coefficient.
                 this->getNaturalConvection(surface,elementID,this->nodeTemperatureIterate,htc,htt);
 
+                // Heat from the fluid is already the mean over the time step and its temperature is found
+                // for the wall at the end of the step. Convection which used temperature of the wall from the
+                // beginning of the step too would never give the heat which the fluid took.
+                double fluidHtc = 0.0;
+                double fluidHtt = 0.0;
+                const bool implicitConvection = timeSolverEnabled && this->findFluidWall(elementID,fluidHtc,fluidHtt);
+
                 Me.fill(0.0);
                 Ke.fill(0.0);
                 fe.fill(0.0);
@@ -573,6 +600,15 @@ void RSolverHeat::prepare()
                             double kcnd = (B[m][0]*B[n][0]+B[m][1]*B[n][1]) * surface.getThickness() * this->elementConduction[elementID];
                             // Convection
                             double kcnv = N[m] * N[n] * htc;
+
+                            if (implicitConvection)
+                            {
+                                // Put where the whole of it multiplies the new temperature and none the old one.
+                                const double value = kcnv * detJ * shapeFunc.getW();
+                                Me[m][n] += timeStepSize * value;
+                                fe[m] -= value * this->nodeTemperature[element.getNodeId(n)];
+                                kcnv = 0.0;
+                            }
 
                             Ke[m][n] += (kcnd + kcnv) * detJ * shapeFunc.getW();
 

@@ -6,6 +6,7 @@
 
 #include <rml_element_shape_derivation.h>
 
+#include "rfluidpair.h"
 #include "rinterfacemodel.h"
 #include "rkepsilonmodel.h"
 #include "rmatrixmanager.h"
@@ -40,6 +41,9 @@ class RSolverFluid : public RSolverGeneric
         //! Longest time step relative to sqrt(h/g), the time in which a wave crosses an
         //! element of size h. Flow and interface overshoot each other in longer ones.
         static const double maxInterfaceStepRatio;
+        //! Largest time step relative to the one in which the shortest waves driven by
+        //! surface tension cross an element (Brackbill, Kothe and Zemach, 1992).
+        static const double maxCapillaryStepRatio;
 
         //! Smallest share of the computed increment the under-relaxation may
         //! fall back to. A step shorter than this buys nothing.
@@ -157,8 +161,8 @@ class RSolverFluid : public RSolverGeneric
 
         //! Interface between two fluids. Volume fraction belongs to the denser one.
         RInterfaceModel interfaceModel;
-        //! Volumes which materials of the denser and of the lighter fluid are taken from.
-        uint fluidVolumes[2];
+        //! Materials of both fluids.
+        RFluidPair fluidPair;
         //! Volume fraction of the denser fluid at the beginning of the analysis. Fluid
         //! which enters is the one which was there, unless a boundary condition gives another.
         RRVector nodeInitialFraction;
@@ -168,6 +172,8 @@ class RSolverFluid : public RSolverGeneric
         //! or without, and their normals. Three leave no direction to slide in.
         std::vector<uint> slidingNodeNWalls;
         std::vector<std::array<RR3Vector,3>> slidingNodeNormals;
+        //! Curvature of the interface, used by surface tension.
+        RRVector nodeCurvature;
         //! Time step for which the interface was moved.
         uint interfaceTimeStep;
         //! Gravity before mixFluids() changes it in elements with both fluids.
@@ -293,6 +299,12 @@ class RSolverFluid : public RSolverGeneric
         //! Find slidingNodes and normals of their walls.
         void findSlidingNodes();
 
+        //! Find walls and their contact angles for curvature of the interface.
+        void findContactWalls();
+
+        //! Return surface tension between the two fluids in units of the solver.
+        double findSurfaceTension() const;
+
         //! Find velocity which carries the interface. It is the velocity of the flow, except on
         //! walls with friction. Fluid does not move there and the interface would never leave
         //! its place, so it slides with the velocity the fluid has one element away.
@@ -302,7 +314,7 @@ class RSolverFluid : public RSolverGeneric
         void findInflowNodes(const RSolverCartesianVector<RRVector> &velocity, RBVector &inflowNodes, RRVector &inflowFraction) const;
 
         //! Mix density and viscosity of elements by volume fractions of fluids and find
-        //! their weight.
+        //! their weight. Force of surface tension is added to the weight.
         void mixFluids();
 
         //! Find nodeDensityHead.

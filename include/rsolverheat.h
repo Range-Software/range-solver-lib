@@ -71,6 +71,10 @@ class RSolverHeat : public RSolverGeneric
         //! solver can hold its walls at the temperature of the solid.
         static const QString solidNodeTemperatureKey;
 
+        //! Key the heat flux from the solid to the fluid is shared under. It is found with the
+        //! heat transfer coefficient and fluid temperature the solid was solved with.
+        static const QString solidWallHeatFluxKey;
+
         //! Constructor.
         explicit RSolverHeat(RModel *pModel, const QString &modelFileName, const QString &convergenceFileName, RSolverSharedData &sharedData);
 

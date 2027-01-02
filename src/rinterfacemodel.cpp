@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
 
 #include "rinterfacemodel.h"
+#include "rwalldistance.h"
 
 //! Share of the longest time step for which upwinded advection is bounded.
 static const double courantNumber = 0.5;
@@ -12,6 +14,53 @@ static const uint nMassIterations = 3;
 //! Share of the longest stable step of sharpening.
 static const double sharpeningSafety = 0.5;
 static const uint maxVolumeIterations = 20;
+//! Curvature is found on nodes where volume fraction is at least this far from
+//! both fluids, and spread to nodes around them.
+static const double minCurvatureFraction = 0.02;
+static const uint nCurvatureSpreads = 3;
+//! Weight of the contact angle relative to all nodes the curvature is found from.
+static const double contactWeight = 10.0;
+//! Weight of points on a wall with a contact angle relative to other points.
+static const double wallPointWeight = 0.1;
+//! Smallest number of edges crossed by the interface its curvature can be found from.
+static const uint minCrossings = 10;
+//! Distance from the interface in elements up to which its crossings with edges are used.
+static const double maxCrossingDistance = 1.5;
+//! Difference between both ways to find curvature, in 1/h, from which the one which uses only
+//! the middle of the interface loses its weight.
+static const double curvatureDifference = 0.15;
+
+//! Solve system of N equations with a symmetric positive matrix. Right side is in the last
+//! column. Return false if the matrix is singular.
+template<uint N>
+static bool solveSymmetric(double (&A)[N][N+1], double (&x)[N])
+{
+    for (uint i=0;i<N;i++)
+    {
+        if (!(A[i][i] > 0.0))
+        {
+            return false;
+        }
+        for (uint j=i+1;j<N;j++)
+        {
+            const double share = A[j][i] / A[i][i];
+            for (uint k=i;k<=N;k++)
+            {
+                A[j][k] -= share * A[i][k];
+            }
+        }
+    }
+    for (uint i=N;i-->0;)
+    {
+        x[i] = A[i][N];
+        for (uint j=i+1;j<N;j++)
+        {
+            x[i] -= A[i][j] * x[j];
+        }
+        x[i] /= A[i][i];
+    }
+    return true;
+}
 
 const double RInterfaceModel::defaultThickness = 0.5;
 
@@ -71,6 +120,80 @@ void RInterfaceModel::initialize(const Flow &flow, const RRVector &elementFracti
         {
             fraction[i] = 0.5 * (lower[i] + upper[i]);
         }
+    }
+    this->correctVolume(volume,RBVector(nn,false),fraction);
+
+    RRVector values(nn);
+    for (uint i=0;i<nn;i++)
+    {
+        values[i] = fraction[i];
+    }
+    this->setNodeFraction(values);
+}
+
+void RInterfaceModel::formProfile(const Flow &flow, const RRVector &elementFraction)
+{
+    this->buildMesh(flow);
+    const uint nn = this->nMeshNodes;
+
+    // Faces between the fluids belong to two tetrahedra with different fractions.
+    typedef struct { std::array<uint,3> nodes; double fraction; } Face;
+    std::vector<Face> faces;
+    faces.reserve(4*this->tetrahedra.size());
+    std::vector<double> lower(nn,1.0);
+    std::vector<double> upper(nn,0.0);
+    double volume = 0.0;
+    uint position = 0;
+    for (uint i=0;i<flow.rModel.getNElements();i++)
+    {
+        if (!flow.computableElements[i] || !R_ELEMENT_TYPE_IS_VOLUME(flow.rModel.getElement(i).getType()))
+        {
+            continue;
+        }
+        const Tetrahedron &t = this->tetrahedra[position++];
+        volume += t.volume * elementFraction[i];
+        for (uint j=0;j<4;j++)
+        {
+            lower[t.nodes[j]] = std::min(lower[t.nodes[j]],elementFraction[i]);
+            upper[t.nodes[j]] = std::max(upper[t.nodes[j]],elementFraction[i]);
+            Face face = { { t.nodes[(j+1)%4], t.nodes[(j+2)%4], t.nodes[(j+3)%4] }, elementFraction[i] };
+            std::sort(face.nodes.begin(),face.nodes.end());
+            faces.push_back(face);
+        }
+    }
+    std::sort(faces.begin(),faces.end(),[](const Face &a, const Face &b) { return a.nodes < b.nodes; });
+
+    const std::vector<RNode> &nodes = flow.rModel.getNodes();
+    const auto nodePosition = [&nodes](uint n) { return RR3Vector(nodes[n].getX(),nodes[n].getY(),nodes[n].getZ()); };
+    RWallDistance interface;
+    for (size_t i=1;i<faces.size();i++)
+    {
+        if (faces[i].nodes == faces[i-1].nodes && faces[i].fraction != faces[i-1].fraction)
+        {
+            interface.addTriangle(nodePosition(faces[i].nodes[0]),nodePosition(faces[i].nodes[1]),nodePosition(faces[i].nodes[2]));
+        }
+    }
+    if (interface.isEmpty())
+    {
+        return;
+    }
+    interface.build();
+
+    std::vector<double> fraction(nn,0.0);
+#pragma omp parallel for default(shared)
+    for (int64_t i=0;i<int64_t(nn);i++)
+    {
+        if (!(this->nodeVolume[i] > 0.0))
+        {
+            continue;
+        }
+        if (lower[i] != upper[i])
+        {
+            fraction[i] = 0.5;
+            continue;
+        }
+        const double distance = interface.findDistance(nodePosition(uint(i))) / (this->thickness * this->nodeSize[i]);
+        fraction[i] = 1.0 / (1.0 + std::exp((lower[i] > 0.5) ? -distance : distance));
     }
     this->correctVolume(volume,RBVector(nn,false),fraction);
 
@@ -257,7 +380,515 @@ void RInterfaceModel::buildMesh(const Flow &flow)
         this->edges.back().mass += t.volume / 20.0;
     }
 
+    this->nodeSize.assign(this->nMeshNodes,0.0);
+    for (const Tetrahedron &t : this->tetrahedra)
+    {
+        for (uint n : t.nodes)
+        {
+            this->nodeSize[n] += 0.25 * t.volume * t.size / this->nodeVolume[n];
+        }
+    }
+
+    this->neighborStart.assign(this->nMeshNodes+1,0);
+    for (const Edge &edge : this->edges)
+    {
+        this->neighborStart[edge.n1+1]++;
+        this->neighborStart[edge.n2+1]++;
+    }
+    std::partial_sum(this->neighborStart.begin(),this->neighborStart.end(),this->neighborStart.begin());
+    this->neighbors.resize(this->neighborStart.back());
+    std::vector<uint> position(this->neighborStart.begin(),this->neighborStart.end()-1);
+    for (const Edge &edge : this->edges)
+    {
+        this->neighbors[position[edge.n1]++] = edge.n2;
+        this->neighbors[position[edge.n2]++] = edge.n1;
+    }
+
     this->meshReady = true;
+}
+
+void RInterfaceModel::setWalls(const std::vector<Wall> &walls, uint nNodes)
+{
+    this->wallStart.assign(nNodes+1,0);
+    for (const Wall &wall : walls)
+    {
+        this->wallStart[wall.nodeID+1]++;
+    }
+    std::partial_sum(this->wallStart.begin(),this->wallStart.end(),this->wallStart.begin());
+    this->walls.resize(walls.size());
+    std::vector<uint> position(this->wallStart.begin(),this->wallStart.end()-1);
+    for (const Wall &wall : walls)
+    {
+        this->walls[position[wall.nodeID]++] = wall;
+    }
+}
+
+void RInterfaceModel::findCurvature(const Flow &flow, double middleShare, RRVector &nodeCurvature)
+{
+    R_ERROR_ASSERT(middleShare >= 0.0 && middleShare <= 1.0);
+    this->buildMesh(flow);
+    const uint nn = this->nMeshNodes;
+
+    std::vector<double> fraction(nn);
+    for (uint i=0;i<nn;i++)
+    {
+        fraction[i] = this->nodeFraction[i];
+    }
+
+    std::vector<double> curvature(nn,0.0);
+    std::vector<double> weight(nn,0.0);
+#pragma omp parallel for default(shared) schedule(dynamic,256)
+    for (int64_t i=0;i<int64_t(nn);i++)
+    {
+        const double f = fraction[i];
+        if (f > minCurvatureFraction && f < 1.0 - minCurvatureFraction &&
+            this->fitCurvature(flow.rModel.getNodes(),fraction,uint(i),false,curvature[i]))
+        {
+            double middleCurvature = 0.0;
+            if (middleShare > 0.0 && this->fitCurvature(flow.rModel.getNodes(),fraction,uint(i),true,middleCurvature))
+            {
+                // They differ a lot only where the interface is not smooth, as steps of elements
+                // at the beginning of an analysis. Its middle then says nothing about curvature.
+                const double difference = middleCurvature - curvature[i];
+                const double ratio = difference * this->nodeSize[i] / curvatureDifference;
+                curvature[i] += middleShare * difference / (1.0 + ratio*ratio);
+            }
+            weight[i] = std::pow(f * (1.0 - f),2);
+        }
+    }
+
+    // Values in the middle of the interface are the best, others follow them.
+    std::vector<double> sum;
+    std::vector<double> sumWeight;
+    for (uint spread=0;spread<nCurvatureSpreads;spread++)
+    {
+        sum.assign(nn,0.0);
+        sumWeight.assign(nn,0.0);
+        for (uint i=0;i<nn;i++)
+        {
+            sum[i] = weight[i] * curvature[i];
+            sumWeight[i] = weight[i];
+            for (uint j=this->neighborStart[i];j<this->neighborStart[i+1];j++)
+            {
+                const uint n = this->neighbors[j];
+                sum[i] += weight[n] * curvature[n];
+                sumWeight[i] += weight[n];
+            }
+        }
+        for (uint i=0;i<nn;i++)
+        {
+            if (sumWeight[i] > 0.0)
+            {
+                curvature[i] = sum[i] / sumWeight[i];
+                // Nodes which got a value only now must not change the others.
+                weight[i] = std::max(weight[i],1.0e-6 * sumWeight[i]);
+            }
+        }
+    }
+
+    nodeCurvature.resize(nn);
+    for (uint i=0;i<nn;i++)
+    {
+        nodeCurvature[i] = curvature[i];
+    }
+}
+
+bool RInterfaceModel::fitCurvature(const std::vector<RNode> &nodes, const std::vector<double> &fraction, uint nodeID, bool middle, double &curvature) const
+{
+    // Points of the middle of the interface are moved by the shift along its normal.
+    typedef struct { double x[3]; double distance; double weight; double shift[3]; } Point;
+
+    const double size = this->nodeSize[nodeID];
+    const double x0[3] = { nodes[nodeID].getX(), nodes[nodeID].getY(), nodes[nodeID].getZ() };
+
+    // Nodes up to two edges away.
+    std::vector<uint> stencil(1,nodeID);
+    for (uint ring=0;ring<2;ring++)
+    {
+        const std::vector<uint> inner(stencil);
+        for (uint n : inner)
+        {
+            stencil.insert(stencil.end(),this->neighbors.begin()+this->neighborStart[n],this->neighbors.begin()+this->neighborStart[n+1]);
+        }
+        std::sort(stencil.begin(),stencil.end());
+        stencil.erase(std::unique(stencil.begin(),stencil.end()),stencil.end());
+    }
+
+    // Coordinates are relative to the node and to the element size.
+    std::vector<Point> points;
+    typedef struct { double normal[3]; double offset; double cosAngle; double weight; } Plane;
+    std::vector<Plane> nodePlanes;
+    for (uint n : stencil)
+    {
+        Point point;
+        point.x[0] = (nodes[n].getX() - x0[0]) / size;
+        point.x[1] = (nodes[n].getY() - x0[1]) / size;
+        point.x[2] = (nodes[n].getZ() - x0[2]) / size;
+
+        const double f = std::clamp(fraction[n],1.0e-3,1.0-1.0e-3);
+        point.distance = std::log(f / (1.0 - f));
+        point.weight = f * (1.0 - f);
+        point.shift[0] = point.shift[1] = point.shift[2] = 0.0;
+        points.push_back(point);
+
+        if (this->wallStart.size() == size_t(this->nMeshNodes)+1)
+        {
+            for (uint i=this->wallStart[n];i<this->wallStart[n+1];i++)
+            {
+                const Wall &wall = this->walls[i];
+                const double r2 = point.x[0]*point.x[0] + point.x[1]*point.x[1] + point.x[2]*point.x[2];
+                nodePlanes.push_back({ { wall.normal[0], wall.normal[1], wall.normal[2] },
+                                       wall.normal[0]*point.x[0] + wall.normal[1]*point.x[1] + wall.normal[2]*point.x[2],
+                                       wall.cosAngle, std::exp(-0.5 * r2) });
+            }
+        }
+    }
+
+    if (middle)
+    {
+        // Normal and distance of the interface from a plane fitted to the nodes.
+        double A[4][5] = {};
+        for (const Point &point : points)
+        {
+            const double *x = point.x;
+            const double weight = point.weight * std::exp(-0.5 * (x[0]*x[0] + x[1]*x[1] + x[2]*x[2]));
+            const double basis[5] = { 1.0, x[0], x[1], x[2], point.distance };
+            for (uint i=0;i<4;i++)
+            {
+                for (uint j=0;j<5;j++)
+                {
+                    A[i][j] += weight * basis[i] * basis[j];
+                }
+            }
+        }
+        const double regularization = 1.0e-6 * A[0][0];
+        for (uint i=0;i<4;i++)
+        {
+            A[i][i] += regularization;
+        }
+        double a[4];
+        if (!solveSymmetric<4>(A,a))
+        {
+            return false;
+        }
+        const double length = std::sqrt(a[1]*a[1] + a[2]*a[2] + a[3]*a[3]);
+        if (!(length > 0.0) || std::fabs(a[0]) > maxCrossingDistance * length)
+        {
+            return false;
+        }
+
+        // Each crossing is three points along the normal. The fitted function is then the
+        // height above the interface, which is quadratic when the interface is.
+        std::vector<Point> crossings;
+        for (size_t i=0;i<stencil.size();i++)
+        {
+            for (uint j=this->neighborStart[stencil[i]];j<this->neighborStart[stencil[i]+1];j++)
+            {
+                const auto neighbor = std::lower_bound(stencil.begin(),stencil.end(),this->neighbors[j]);
+                if (this->neighbors[j] <= stencil[i] || neighbor == stencil.end() || *neighbor != this->neighbors[j])
+                {
+                    continue;
+                }
+                const Point &point1 = points[i];
+                const Point &point2 = points[size_t(neighbor - stencil.begin())];
+                if ((point1.distance >= 0.0) == (point2.distance >= 0.0))
+                {
+                    continue;
+                }
+                const double t = point1.distance / (point1.distance - point2.distance);
+                for (double height : { -0.5, 0.0, 0.5 })
+                {
+                    Point crossing;
+                    for (uint k=0;k<3;k++)
+                    {
+                        crossing.shift[k] = height * a[k+1] / length;
+                        crossing.x[k] = (1.0 - t) * point1.x[k] + t * point2.x[k] + crossing.shift[k];
+                    }
+                    crossing.distance = height;
+                    crossing.weight = 1.0;
+                    crossings.push_back(crossing);
+                }
+            }
+        }
+        if (crossings.size() < 3 * minCrossings)
+        {
+            return false;
+        }
+        points.swap(crossings);
+    }
+
+    // Faces of the same wall make one plane, which is the one of the nearest face. Its angle
+    // is the mean one where walls with different angles meet.
+    std::stable_sort(nodePlanes.begin(),nodePlanes.end(),[](const Plane &a, const Plane &b) { return a.weight > b.weight; });
+    std::vector<Plane> planes;
+    for (const Plane &nodePlane : nodePlanes)
+    {
+        bool found = false;
+        for (Plane &plane : planes)
+        {
+            const double product = plane.normal[0]*nodePlane.normal[0] + plane.normal[1]*nodePlane.normal[1] + plane.normal[2]*nodePlane.normal[2];
+            if (product > 0.9 && std::fabs(nodePlane.offset - plane.offset) < 0.3)
+            {
+                plane.cosAngle = (plane.weight * plane.cosAngle + nodePlane.weight * nodePlane.cosAngle) / (plane.weight + nodePlane.weight);
+                plane.weight += nodePlane.weight;
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            planes.push_back(nodePlane);
+        }
+    }
+
+    // Cosine of 90 degrees is not exactly zero.
+    const auto isPerpendicular = [](const Plane &plane) { return std::fabs(plane.cosAngle) < 1.0e-3; };
+
+    // All fluid near the edge of a moving drop has almost the same velocity, and the interface
+    // keeps its old angle on the wall itself while it already has the right one next to it.
+    // Points on the wall would therefore pull a drop too far.
+    for (const Plane &plane : planes)
+    {
+        if (isPerpendicular(plane))
+        {
+            continue;
+        }
+        for (Point &point : points)
+        {
+            double offset = -plane.offset;
+            for (uint k=0;k<3;k++)
+            {
+                offset += plane.normal[k] * (point.x[k] - point.shift[k]);
+            }
+            if (std::fabs(offset) < 0.1)
+            {
+                point.weight *= wallPointWeight;
+            }
+        }
+    }
+
+    // Mirrored points make the interface perpendicular to a wall. Other contact angles are
+    // valid only where the interface touches the wall.
+    const size_t nPoints = points.size();
+    for (const Plane &plane : planes)
+    {
+        if (!isPerpendicular(plane))
+        {
+            continue;
+        }
+        for (size_t i=0;i<nPoints;i++)
+        {
+            Point point = points[i];
+            const double offset = plane.normal[0]*point.x[0] + plane.normal[1]*point.x[1] + plane.normal[2]*point.x[2] - plane.offset;
+            if (std::fabs(offset) < 0.1)
+            {
+                continue;
+            }
+            for (uint k=0;k<3;k++)
+            {
+                point.x[k] -= 2.0 * offset * plane.normal[k];
+            }
+            points.push_back(point);
+        }
+    }
+
+    // Least squares with the function a0 + a1*x + a2*y + a3*z + a4*x^2/2 + a5*y^2/2 + a6*z^2/2
+    // + a7*x*y + a8*x*z + a9*y*z.
+    double M[10][11] = {};
+    for (const Point &point : points)
+    {
+        const double *x = point.x;
+        const double r2 = x[0]*x[0] + x[1]*x[1] + x[2]*x[2];
+        const double weight = point.weight * std::exp(-0.5 * r2);
+        const double basis[11] = { 1.0, x[0], x[1], x[2], 0.5*x[0]*x[0], 0.5*x[1]*x[1], 0.5*x[2]*x[2],
+                                   x[0]*x[1], x[0]*x[2], x[1]*x[2], point.distance };
+        for (uint i=0;i<10;i++)
+        {
+            for (uint j=i;j<11;j++)
+            {
+                M[i][j] += weight * basis[i] * basis[j];
+            }
+        }
+    }
+
+    // Plane fitted to the same points. It says where the interface touches walls and in which
+    // direction.
+    const double totalWeight = M[0][0];
+    const double regularization = 1.0e-6 * totalWeight;
+    double L[4][5];
+    for (uint i=0;i<4;i++)
+    {
+        for (uint j=0;j<4;j++)
+        {
+            L[i][j] = M[std::min(i,j)][std::max(i,j)];
+        }
+        L[i][i] += regularization;
+        L[i][4] = M[i][10];
+    }
+    double g[4];
+    if (!solveSymmetric<4>(L,g))
+    {
+        return false;
+    }
+    const double steepness2 = g[1]*g[1] + g[2]*g[2] + g[3]*g[3];
+
+    // Quadratic function without contact angles says better than the plane where the interface
+    // touches walls. It is the plane if there are not enough points.
+    double q[10] = { g[0], g[1], g[2], g[3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
+    if (std::any_of(planes.begin(),planes.end(),[&](const Plane &plane) { return !isPerpendicular(plane); }))
+    {
+        double Q[10][11];
+        for (uint i=0;i<10;i++)
+        {
+            for (uint j=0;j<11;j++)
+            {
+                Q[i][j] = M[std::min(i,j)][std::max(i,j)];
+            }
+            Q[i][i] += 1.0e-3 * totalWeight;
+        }
+        double solution[10];
+        if (solveSymmetric<10>(Q,solution))
+        {
+            std::copy(solution,solution+10,q);
+        }
+    }
+
+    // Slope of the interface at the nearest point where it touches a wall is given by the
+    // contact angle.
+    for (const Plane &plane : planes)
+    {
+        if (isPerpendicular(plane))
+        {
+            continue;
+        }
+        const double *m = plane.normal;
+        const double gn = g[1]*m[0] + g[2]*m[1] + g[3]*m[2];
+        const double gt[3] = { g[1] - gn*m[0], g[2] - gn*m[1], g[3] - gn*m[2] };
+        const double gt2 = gt[0]*gt[0] + gt[1]*gt[1] + gt[2]*gt[2];
+        if (!(gt2 > 1.0e-4 * steepness2))
+        {
+            // The interface is parallel to the wall and does not touch it nearby.
+            continue;
+        }
+        double x[3];
+        for (uint k=0;k<3;k++)
+        {
+            x[k] = plane.offset * m[k] - (g[0] + gn * plane.offset) / gt2 * gt[k];
+        }
+        for (uint pass=0;pass<4;pass++)
+        {
+            // Newton's method along the wall.
+            const double d[3] = { q[1] + q[4]*x[0] + q[7]*x[1] + q[8]*x[2],
+                                  q[2] + q[7]*x[0] + q[5]*x[1] + q[9]*x[2],
+                                  q[3] + q[8]*x[0] + q[9]*x[1] + q[6]*x[2] };
+            const double distance = q[0] + 0.5 * (x[0]*(q[1]+d[0]) + x[1]*(q[2]+d[1]) + x[2]*(q[3]+d[2]));
+            const double dn = d[0]*m[0] + d[1]*m[1] + d[2]*m[2];
+            const double dt[3] = { d[0] - dn*m[0], d[1] - dn*m[1], d[2] - dn*m[2] };
+            const double slope = std::sqrt(dt[0]*dt[0] + dt[1]*dt[1] + dt[2]*dt[2]);
+            if (!(slope*slope > 0.05 * steepness2))
+            {
+                break;
+            }
+            const double move = std::clamp(-distance/slope,-0.5,0.5);
+            for (uint k=0;k<3;k++)
+            {
+                x[k] += move * dt[k] / slope;
+            }
+        }
+        const double r2 = x[0]*x[0] + x[1]*x[1] + x[2]*x[2];
+        const double weight = contactWeight * totalWeight * std::exp(-0.5 * r2);
+        // Direction along the interface which has the contact angle. The function does not
+        // change in it, however thick the interface is. Thickness changes when the interface
+        // moves, and small angles found from it would be wrong by several degrees.
+        const double sinAngle = std::sqrt(std::max(0.0,1.0 - plane.cosAngle*plane.cosAngle));
+        double d[3];
+        for (uint k=0;k<3;k++)
+        {
+            d[k] = sinAngle * m[k] - plane.cosAngle * gt[k] / std::sqrt(gt2);
+        }
+        const double basis[11] = { 0.0, d[0], d[1], d[2], x[0]*d[0], x[1]*d[1], x[2]*d[2],
+                                   x[0]*d[1] + x[1]*d[0], x[0]*d[2] + x[2]*d[0], x[1]*d[2] + x[2]*d[1], 0.0 };
+        for (uint i=0;i<10;i++)
+        {
+            for (uint j=i;j<11;j++)
+            {
+                M[i][j] += weight * basis[i] * basis[j];
+            }
+        }
+    }
+
+    // Directions in which there are no points get no curvature.
+    for (uint i=0;i<10;i++)
+    {
+        M[i][i] += regularization;
+        for (uint j=0;j<i;j++)
+        {
+            M[i][j] = M[j][i];
+        }
+    }
+    double a[10];
+    if (!solveSymmetric<10>(M,a))
+    {
+        return false;
+    }
+
+    const double length = std::sqrt(a[1]*a[1] + a[2]*a[2] + a[3]*a[3]);
+    if (!(length > 0.0))
+    {
+        return false;
+    }
+    const double n[3] = { a[1]/length, a[2]/length, a[3]/length };
+    const double H[3][3] = { { a[4], a[7], a[8] }, { a[7], a[5], a[9] }, { a[8], a[9], a[6] } };
+    // Second derivatives along the interface, S = -P*H*P/length with P = I - n*n.
+    double P[3][3];
+    for (uint i=0;i<3;i++)
+    {
+        for (uint j=0;j<3;j++)
+        {
+            P[i][j] = ((i == j) ? 1.0 : 0.0) - n[i]*n[j];
+        }
+    }
+    double S[3][3] = {};
+    for (uint i=0;i<3;i++)
+    {
+        for (uint j=0;j<3;j++)
+        {
+            for (uint k=0;k<3;k++)
+            {
+                for (uint l=0;l<3;l++)
+                {
+                    S[i][j] -= P[i][k] * H[k][l] * P[l][j] / length;
+                }
+            }
+        }
+    }
+    double sum = 0.0;
+    double sum2 = 0.0;
+    for (uint i=0;i<3;i++)
+    {
+        sum += S[i][i];
+        for (uint j=0;j<3;j++)
+        {
+            sum2 += S[i][j] * S[i][j];
+        }
+    }
+    if (middle)
+    {
+        // Surfaces of the same height have the same curvature.
+        curvature = std::clamp(sum,-2.0,2.0) / size;
+        return true;
+    }
+
+    // This is the curvature of a surface through the node. The interface is at given
+    // distance from it and each of its radii is longer by that distance.
+    const double product = 0.5 * (sum*sum - sum2);
+    const double distance = std::clamp(a[0] / length,-2.0,2.0);
+    const double share = std::max(1.0 + sum * distance + product * distance * distance,0.25);
+    curvature = (sum + 2.0 * product * distance) / share;
+
+    // A smaller drop could not be seen by the mesh.
+    curvature = std::clamp(curvature,-2.0,2.0) / size;
+    return true;
 }
 
 double RInterfaceModel::buildAdvection(const Flow &flow)

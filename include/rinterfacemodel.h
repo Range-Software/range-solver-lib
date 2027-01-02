@@ -1,6 +1,7 @@
 #ifndef RINTERFACEMODEL_H
 #define RINTERFACEMODEL_H
 
+#include <array>
 #include <vector>
 
 #include <rbl_bvector.h>
@@ -36,6 +37,15 @@ class RInterfaceModel
                 return this->pNodeInterfaceVelocity ? *this->pNodeInterfaceVelocity : this->nodeVelocity;
             }
         } Flow;
+
+        //! Wall the fluids touch at a node. The normal points out of the fluids. The contact
+        //! angle is measured in the first fluid, its cosine is 1 where that fluid wets the wall.
+        typedef struct _Wall
+        {
+            uint nodeID;
+            RR3Vector normal;
+            double cosAngle;
+        } Wall;
 
         //! Default half thickness of the interface relative to the element size.
         static const double defaultThickness;
@@ -73,8 +83,17 @@ class RInterfaceModel
         std::vector<Edge> edges;
         //! Volume which belongs to each node.
         std::vector<double> nodeVolume;
+        //! Mean size of elements around each node.
+        std::vector<double> nodeSize;
+        //! Nodes connected to node i are from neighborStart[i] to neighborStart[i+1].
+        std::vector<uint> neighborStart;
+        std::vector<uint> neighbors;
         uint nMeshNodes;
         bool meshReady;
+
+        //! Normals of walls at nodes, found from wallStart as neighbors are.
+        std::vector<uint> wallStart;
+        std::vector<Wall> walls;
 
         //! Volume fraction of the first fluid on nodes.
         RRVector nodeFraction;
@@ -103,6 +122,11 @@ class RInterfaceModel
         //! a flat interface flat and the volume exact.
         void initialize(const Flow &flow, const RRVector &elementFraction);
 
+        //! Set volume fraction as initialize() does, but with the profile which a moving
+        //! interface has. It is found from the distance to the faces between both fluids.
+        //! Curvature can not be found from values which are only whole or a half.
+        void formProfile(const Flow &flow, const RRVector &elementFraction);
+
         //! Half thickness of the interface relative to the element size.
         double getThickness() const { return this->thickness; }
         void setThickness(double thickness);
@@ -122,6 +146,20 @@ class RInterfaceModel
 
         //! The same, fixed nodes have values of given volume fraction.
         void solve(const Flow &flow, double timeStepSize, const RBVector &fixedNodes, const RRVector &fixedFraction);
+
+        //! Set walls. A node has one for each face around it. Curvature is found as if the
+        //! interface had its contact angle at walls, and surface tension pulls it there.
+        void setWalls(const std::vector<Wall> &walls, uint nNodes);
+
+        //! Find curvature of the interface on nodes, sum of both main curvatures. It is
+        //! positive where the first fluid is convex, as in a drop. It is the same
+        //! across the interface and zero far from it.
+        //! It is a mean of two ways to find it, middleShare from 0 to 1 is the weight of the
+        //! second one. The first one uses the whole thickness of the interface. It is calm, but
+        //! outer layers of a moving interface stay behind its middle and curvature with them,
+        //! which slows down waves. The second one uses only the middle of the interface. It does
+        //! not stay behind, but it is sensitive to small disturbances.
+        void findCurvature(const Flow &flow, double middleShare, RRVector &nodeCurvature);
 
         //! Largest change of the volume fraction between the last two passes.
         double getConvergence() const { return this->convergence; }
@@ -158,6 +196,11 @@ class RInterfaceModel
         void correctVolume(double volume, const RBVector &fixedNodes, std::vector<double> &fraction) const;
 
         double findVolume(const std::vector<double> &fraction) const;
+
+        //! Find curvature at a node by a quadratic function fitted to the distance from the
+        //! interface on nodes around, or only to points where the middle of the interface crosses
+        //! edges around. Return false if there are not enough of them.
+        bool fitCurvature(const std::vector<RNode> &nodes, const std::vector<double> &fraction, uint nodeID, bool middle, double &curvature) const;
 
 };
 

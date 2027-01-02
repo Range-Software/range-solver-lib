@@ -4,6 +4,7 @@
 #include <rbl_stop_watch.h>
 #include <rml_element_shape_derivation.h>
 
+#include "rfluidpair.h"
 #include "rmatrixmanager.h"
 #include "rsolvergeneric.h"
 #include "rturbulentmixing.h"
@@ -21,6 +22,22 @@ class RSolverFluidHeat : public RSolverGeneric
         RRVector elementConduction;
         //! Element density vector.
         RRVector elementDensity;
+        //! How much less heat is conducted across the interface of two fluids than along it,
+        //! and the direction across it. It is zero where there is no interface.
+        RRVector elementConductionDrop;
+        std::vector<RR3Vector> elementInterfaceNormal;
+        //! Materials of both fluids where their interface is tracked.
+        RFluidPair fluidPair;
+        //! Share of volume of elements which the denser fluid has, and the one it had at the
+        //! beginning of the time step. The latter is empty if it is not known.
+        RRVector elementShare;
+        RRVector elementShareOld;
+        //! Time step for which the previous share was stored.
+        uint shareTimeStep;
+        //! Nodes of elements through which the interface passes.
+        RBVector interfaceNodes;
+        //! Change of node temperature by balanceHeat().
+        RRVector nodeTemperatureCorrection;
         //! Node temperature.
         RRVector nodeTemperature;
         //! Node temperature at the end of the previous time step.
@@ -92,6 +109,12 @@ class RSolverFluidHeat : public RSolverGeneric
         //! Wall reference temperature - the fluid temperature the conductance acts
         //! across. Meaningful only where elementWallHtc is not negative.
         RRVector elementWallHtt;
+        //! Heat flux from walls to the fluid as it was solved. Zero on walls which are not coupled.
+        RRVector elementWallFlux;
+        //! True if heat exchanged by the solid and the fluid was not the same in the last time step.
+        bool wallHeatDiffers;
+        //! True once it was reported that the solid and the fluid did not exchange the same heat.
+        bool wallHeatReported;
 
         //! Vector of element level shape function derivatives.
         std::vector<RElementShapeDerivation *> shapeDerivations;
@@ -127,7 +150,33 @@ class RSolverFluidHeat : public RSolverGeneric
         //! Check if solver has converged.
         bool hasConverged() const override;
 
+        //! Warn if the solid and the fluid did not exchange the same heat, because they were
+        //! solved too few times.
+        void finishTimeStep() override;
+
     protected:
+
+        //! Heat is solved here in fluids only. A solid and entities which lie on it are left to the
+        //! heat solver, also if they carry a condition which both solvers read.
+        void findComputableElements(RProblemType problemType) override;
+
+        //! Find material properties of elements. Where an interface of two fluids is tracked,
+        //! they follow the fluids, not the volumes in which the fluids were at the beginning.
+        void findMaterialProperties();
+
+        //! Find temperature which nodes between two fluids have at the beginning. They belong to
+        //! volumes of both, and mean temperature weighted by heat capacity keeps heat of both.
+        void findInterfaceTemperature();
+
+        //! Return heat to fluids which their motion took from them. A node which the interface
+        //! passes changes the fluid, but keeps its temperature, so the fluid which comes there is
+        //! heated or cooled by no reason. The error is found from heat of both fluids, and it
+        //! is put back to nodes at the interface. It makes none of them hotter or colder than
+        //! nodes around it.
+        void balanceHeat();
+
+        //! Return thermal conductivity of the element in the given direction.
+        double findDirectionalConduction(uint elementID, const RR3Vector &direction) const;
 
         //! Find temperature scale.
         double findTemperatureScale() const;
@@ -194,7 +243,7 @@ class RSolverFluidHeat : public RSolverGeneric
 
         //! Return SUPG stabilization parameter of the element.
         //! sv is the derivative of shape functions along the flow multiplied by speed.
-        double findStabilization(uint elementID, const RRVector &sv, double speed) const;
+        double findStabilization(uint elementID, const RRVector &sv, const RR3Vector &velocity) const;
 
         //! Find nodes which are hotter or colder than all of their neighbours.
         void findExtremeNodes();

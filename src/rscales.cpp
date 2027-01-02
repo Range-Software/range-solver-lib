@@ -220,6 +220,7 @@ double RScales::findScaleFactor(RVariableType variableType) const
         case R_VARIABLE_VELOCITY_Z:
             return this->metre/this->second;
         case R_VARIABLE_VOF:
+        case R_VARIABLE_CONTACT_ANGLE:
             return 1.0;
         case R_VARIABLE_VOLUME_FLOW_RATE:
             return std::pow(this->metre,3)/this->second;

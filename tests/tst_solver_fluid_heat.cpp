@@ -210,6 +210,9 @@ private slots:
     void wallHeatIsConducted_data();
     void wallHeatIsConducted();
     void wallHeatIsStored();
+    void buoyantFlowInCavity_data();
+    void buoyantFlowInCavity();
+    void densityFollowsTemperature();
 };
 
 void TestSolverFluidHeat::wallHeatTransfer_data()
@@ -414,6 +417,149 @@ void TestSolverFluidHeat::wallHeatIsStored()
         }
     }
     QVERIFY2(std::fabs(energy - heat*time) < 1.0e-3*heat*time,qPrintable(QString("%1 J, expected %2 J").arg(energy).arg(heat*time)));
+}
+
+//! Square cavity with walls, one element thick. Density changes linearly by the given share between both
+//! temperatures. Surfaces 3 and 4 are the top and the sides, pressure is given at a corner of the bottom.
+static RModel buildCavity(uint n, double viscosity, double g, double densityChange)
+{
+    const Block block = {n,n,1,1.0,1.0,1.0/double(n)};
+    RModel model = buildBlock(block,1.0);
+    for (uint i=0;i<n;i++)
+    {
+        TurbulentFlowModels::addQuad(model,3,block.node(i,n,0),block.node(i,n,1),block.node(i+1,n,1),block.node(i+1,n,0));
+        for (uint j=0;j<n;j++)
+        {
+            for (uint k=0;k<2;k++)
+            {
+                TurbulentFlowModels::addQuad(model,4,block.node(i,j,k),block.node(i+1,j,k),block.node(i+1,j+1,k),block.node(i,j+1,k));
+            }
+        }
+    }
+    RElement point(R_ELEMENT_POINT);
+    point.setNodeId(0,block.node(0,0,0));
+    model.addElement(point,true,0);
+
+    RMaterial material(RMaterial::Liquid);
+    RMaterialProperty density(RMaterialProperty::Density);
+    density.clear();
+    density.add(coldTemperature,1.0 + 0.5*densityChange);
+    density.add(hotTemperature,1.0 - 0.5*densityChange);
+    material.add(density);
+    material.add(property(RMaterialProperty::DynamicViscosity,viscosity));
+    material.add(property(RMaterialProperty::HeatCapacity,1.0));
+    material.add(property(RMaterialProperty::ThermalConductivity,1.0));
+    model.getVolume(0).setMaterial(material);
+
+    for (uint i=0;i<model.getNSurfaces();i++)
+    {
+        model.getSurface(i).addBoundaryCondition(RBoundaryCondition((i == 4) ? R_BOUNDARY_CONDITION_WALL_FRICTIONLESS : R_BOUNDARY_CONDITION_WALL));
+    }
+    RBoundaryCondition pressure(R_BOUNDARY_CONDITION_PRESSURE_EXPLICIT);
+    pressure.getComponent(pressure.findComponentPosition(R_VARIABLE_PRESSURE)).add(0.0,0.0);
+    model.getPoint(0).addBoundaryCondition(pressure);
+
+    REnvironmentCondition gravity(R_ENVIRONMENT_CONDITION_G_ACCELERATION);
+    for (uint i=0;i<gravity.size();i++)
+    {
+        RConditionComponent &component = gravity.getComponent(i);
+        while (component.size() > 0)
+        {
+            component.remove(uint(0));
+        }
+        component.add(0.0,(component.getType() == R_VARIABLE_G_ACCELERATION_Y) ? -g : 0.0);
+    }
+    model.getVolume(0).addEnvironmentCondition(gravity);
+
+    RProblemTaskItem taskTree;
+    taskTree.setNIterations(100);
+    taskTree.setCvgValue(1.0e-4);
+    taskTree.addChild(RProblemTaskItem(R_PROBLEM_FLUID));
+    taskTree.addChild(RProblemTaskItem(R_PROBLEM_FLUID_HEAT));
+    model.setProblemTaskTree(taskTree);
+    return model;
+}
+
+void TestSolverFluidHeat::buoyantFlowInCavity_data()
+{
+    QTest::addColumn<double>("rayleigh");
+    QTest::addColumn<double>("expectedU");
+    QTest::addColumn<double>("expectedV");
+    QTest::addColumn<double>("expectedHeat");
+
+    // G. de Vahl Davis, Natural convection of air in a square cavity: a bench mark numerical solution, 1983
+    QTest::newRow("Ra 1000") << 1.0e3 << 3.649 << 3.697 << 1.118;
+    QTest::newRow("Ra 10000") << 1.0e4 << 16.178 << 19.617 << 2.243;
+}
+
+//! Flow in a cavity between a hot and a cold wall is driven only by density, which depends on temperature.
+void TestSolverFluidHeat::buoyantFlowInCavity()
+{
+    QFETCH(double,rayleigh);
+    QFETCH(double,expectedU);
+    QFETCH(double,expectedV);
+    QFETCH(double,expectedHeat);
+
+    const uint n = 20;
+    const double prandtl = 0.71;
+    const double densityChange = 0.01;
+    RModel model = buildCavity(n,prandtl,rayleigh*prandtl/densityChange,densityChange);
+    setTemperature(model,1,hotTemperature);
+    setTemperature(model,2,coldTemperature);
+
+    QString errorMessage;
+    QVERIFY2(TurbulentFlowModels::runSolver(model,errorMessage),qPrintable(errorMessage));
+
+    using TurbulentFlowModels::value;
+    const Block block = {n,n,1,1.0,1.0,1.0/double(n)};
+    double u = 0.0;
+    double v = 0.0;
+    double heat = 0.0;
+    for (uint i=0;i<=n;i++)
+    {
+        const uint middle = block.node(n/2,i,0);
+        u = std::max(u,value(model,R_VARIABLE_VELOCITY,middle,0));
+        v = std::max(v,value(model,R_VARIABLE_VELOCITY,block.node(i,n/2,0),1));
+        const double gradient = (value(model,R_VARIABLE_TEMPERATURE,middle+1) - value(model,R_VARIABLE_TEMPERATURE,middle-1)) * 0.5 * n;
+        const double flux = value(model,R_VARIABLE_VELOCITY,middle,0) * (value(model,R_VARIABLE_TEMPERATURE,middle) - coldTemperature) - gradient;
+        heat += ((i == 0 || i == n) ? 0.5 : 1.0) * flux / (n * (hotTemperature - coldTemperature));
+    }
+    qInfo("largest velocity %g along X, %g along Y, heat %g, published %g, %g, %g",u,v,heat,expectedU,expectedV,expectedHeat);
+    QCOMPARE_LT(std::fabs(u - expectedU),0.05*expectedU);
+    QCOMPARE_LT(std::fabs(v - expectedV),0.05*expectedV);
+    QCOMPARE_LT(std::fabs(heat - expectedHeat),0.05*expectedHeat);
+}
+
+//! Pressure at the top of a column depends on density. A restarted analysis must not start with the cold one.
+void TestSolverFluidHeat::densityFollowsTemperature()
+{
+    const double g = 10.0;
+    const double densityChange = 0.2;
+    RModel model = buildCavity(4,1.0,g,densityChange);
+    for (uint i : { 1u, 2u })
+    {
+        setTemperature(model,i,hotTemperature);
+    }
+    setTransient(model,40,0.1);
+    RProblemTaskItem taskTree = model.getProblemTaskTree();
+    taskTree.setNIterations(1);
+    model.setProblemTaskTree(taskTree);
+
+    const Block block = {4,4,1,1.0,1.0,0.25};
+    const double expected = -g * (1.0 - 0.5*densityChange);
+    QString errorMessage;
+    for (bool restart : { false, true })
+    {
+        model.getProblemSetup().setRestart(restart);
+        if (restart)
+        {
+            setTransient(model,1,0.1);
+        }
+        QVERIFY2(TurbulentFlowModels::runSolver(model,errorMessage),qPrintable(errorMessage));
+        const double pressure = TurbulentFlowModels::value(model,R_VARIABLE_PRESSURE,block.node(2,4,0));
+        qInfo("pressure %g, expected %g",pressure,expected);
+        QCOMPARE_LT(std::fabs(pressure - expected),0.01*std::fabs(expected));
+    }
 }
 
 QTEST_APPLESS_MAIN(TestSolverFluidHeat)

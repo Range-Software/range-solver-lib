@@ -119,6 +119,10 @@ class RSolverGeneric
         //! analysis in every time step. Results are stored in the model.
         virtual void finishTask();
 
+        //! Called once all tasks of a time step are finished, in a steady-state analysis
+        //! once at its end. Results are stored in the model.
+        virtual void finishTimeStep();
+
         //! Called once at the end of a steady-state analysis with the number of times the solver has run.
         virtual void finishSteadyState(uint nExecutions);
 
